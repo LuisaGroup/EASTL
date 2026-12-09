@@ -861,7 +861,23 @@ namespace eastl
 		  mAllocator(allocator)
 	{
 		reset_lose_memory();
-		swap(x); // swap will directly or indirectly handle the possibility that mAllocator != x.mAllocator.
+		// swap() also swaps the allocators, so on its own it would silently discard the allocator
+		// that the caller asked for (and the nodes would stay with x's allocator). Steal the nodes
+		// only when the two allocators are interchangeable, otherwise move the elements into nodes
+		// of our own and let x release its own nodes with its own allocator.
+		bool bEquivalentAllocators = false;
+		if constexpr(eastl::has_equality_v<allocator_type>)
+			bEquivalentAllocators = (mAllocator == x.mAllocator);
+		if(bEquivalentAllocators)
+		{
+			swap(x);
+		}
+		else
+		{
+			for(iterator it = x.begin(); it != x.end(); ++it)
+				insert(eastl::move(*it));
+			x.clear();
+		}
 	}
 
 

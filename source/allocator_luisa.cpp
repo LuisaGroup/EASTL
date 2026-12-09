@@ -127,9 +127,22 @@ static inline void* eastl_posix_memalign(size_t align, size_t size)
 	}
 
 
-	void* allocator::allocate(size_t n, size_t alignment, size_t offset [[maybe_unused]], int flags)
+	void* allocator::allocate(size_t n, size_t alignment, size_t offset, int flags)
 	{
+		// A non-zero `offset` is a request for a block whose *offset-th* byte is aligned, i.e.
+		// (result + offset) % alignment == 0 for mimalloc's mi_malloc_aligned_at() and for the
+		// CRT's _aligned_offset_malloc(). EASTL itself does not support it (fixed_pool_base::init()
+		// documents its alignmentOffset parameter as "To do: Support alignmentOffset", and
+		// eastl::allocate_memory() asserts the opposite convention, (result - offset) % alignment ==
+		// 0), so there is no way to return a block that satisfies every caller. It used to be
+		// asserted away only and silently ignored in release builds, which handed out a wrongly
+		// aligned block; failing loudly is the only safe option left until EASTL defines a
+		// convention.
 		EASTL_ASSERT(offset == 0u);
+		if (EASTL_UNLIKELY(offset != 0u))
+		{
+			return nullptr;
+		}
 		if (alignment <= EASTL_SYSTEM_ALLOCATOR_MIN_ALIGNMENT)
 		{
 			return allocate(n, flags);
@@ -144,8 +157,6 @@ static inline void* eastl_posix_memalign(size_t align, size_t size)
 #endif
 #endif
 	}
-
-
 	void allocator::deallocate(void* p, size_t)
 	{
 #ifdef EASTL_CUSTOM_MALLOC_ENABLED

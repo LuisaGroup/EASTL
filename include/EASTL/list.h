@@ -1172,7 +1172,24 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline void list<T, Allocator>::resize(size_type n)
 	{
-		resize(n, value_type());
+		// Default-insert the appended elements instead of copying a temporary value_type() into
+		// them: resize(n) only requires the element type to be default constructible, but
+		// resize(n, value_type()) also requires it to be copy constructible and so failed to
+		// compile for move-only element types.
+		iterator current(internalNode().mpNext);
+		size_type i = 0;
+		while((current.mpNode != &internalNode()) && (i < n))
+		{
+			++current;
+			++i;
+		}
+		if(i == n)
+			erase(current, &internalNode());
+		else
+		{
+			for(; i < n; ++i)
+				emplace_back();
+		}
 	}
 
 
@@ -1870,7 +1887,10 @@ namespace eastl
 				throw;
 			}
 		#else
-			::new((void*)&pNode->mValue) value_type;
+			// value_type() (not value_type) so that a trivial element type is value-initialized,
+			// matching the exception-enabled path above and the standard's DefaultInsertable
+			// semantics (push_back() used to leave e.g. an int with an indeterminate value).
+			::new((void*)&pNode->mValue) value_type();
 		#endif
 
 		return pNode;

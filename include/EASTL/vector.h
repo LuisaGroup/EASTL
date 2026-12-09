@@ -267,7 +267,12 @@ namespace eastl
 		size_type size() const EA_NOEXCEPT;
 		size_type size_bytes() const EA_NOEXCEPT;
 		size_type capacity() const EA_NOEXCEPT;
-		constexpr size_type max_size() const EA_NOEXCEPT { return eastl::numeric_limits<size_type>::max();}
+		// The largest number of elements that can be stored: bounded both by the address space
+		// (max_size() * sizeof(value_type) must fit in size_type) and by difference_type, which
+		// is what size()/capacity() arithmetic (mpEnd - mpBegin) is expressed in. Returning
+		// size_type's maximum here ignored sizeof(value_type), so a reserve() whose byte count
+		// overflowed was accepted.
+		constexpr size_type max_size() const EA_NOEXCEPT { return (size_type)eastl::numeric_limits<difference_type>::max() / sizeof(value_type); }
 
 		void resize(size_type n, const value_type& value);
 		void resize(size_type n);
@@ -818,7 +823,9 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline typename vector<T, Allocator>::size_type vector<T, Allocator>::size_bytes() const EA_NOEXCEPT
 	{
-		return reinterpret_cast<size_type>(mpEnd) - reinterpret_cast<size_type>(mpBegin);
+		// Round-tripping the pointers through size_type was pointless (and not portable); the byte
+		// size of the used range is its element count times the element size.
+		return static_cast<size_type>(mpEnd - mpBegin) * sizeof(value_type);
 	}
 
 
@@ -1307,7 +1314,11 @@ namespace eastl
 
 		// C++11 stipulates that position is const_iterator, but the return value is iterator.
 		iterator destPosition = const_cast<value_type*>(position);
-		*destPosition = eastl::move(*(mpEnd - 1));
+		// Erasing the last element must not move-assign it onto itself: a move assignment that
+		// releases the source's resource (unique_ptr, string, or any "steal" implementation) would
+		// be reading the value it just destroyed, and the object is destroyed right below anyway.
+		if(destPosition != (mpEnd - 1))
+			*destPosition = eastl::move(*(mpEnd - 1));
 
 		// pop_back();
 		--mpEnd;

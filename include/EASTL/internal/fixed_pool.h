@@ -118,6 +118,33 @@ namespace eastl
 	struct aligned_buffer<size, 4096> { EA_PREFIX_ALIGN(4096) aligned_buffer_char buffer[size] EA_POSTFIX_ALIGN(4096); };
 
 
+	namespace Internal
+	{
+		/// GetOverflowAllocatorStub
+		///
+		/// Returns a reference to a dummy object which is never meant to be used. It exists only
+		/// so that the bEnableOverflow == false allocator specializations can implement
+		/// get_overflow_allocator() without dereferencing a null pointer (undefined behaviour).
+		///
+		template <typename Allocator>
+		Allocator& GetOverflowAllocatorStub()
+		{
+			if constexpr(eastl::is_default_constructible_v<Allocator>)
+			{
+				static Allocator sAllocatorStub;
+				return sAllocatorStub;
+			}
+			else
+			{
+				// The allocator type cannot be default constructed, so no dummy instance can be
+				// created; return a reference to zero-initialized, suitably aligned storage instead.
+				static aligned_buffer<sizeof(Allocator), EASTL_ALIGN_OF(Allocator)> sAllocatorStub = {};
+				return *reinterpret_cast<Allocator*>(&sAllocatorStub);
+			}
+		}
+	} // namespace Internal
+
+
 
 
 	///////////////////////////////////////////////////////////////////////////
@@ -519,7 +546,15 @@ namespace eastl
 			return p;
 		}
 
-		void deallocate(void* p)
+		/// deallocate
+		///
+		/// Frees a block of n bytes which was returned by allocate(). n must be the byte
+		/// size that was originally requested from the (overflow) allocator and is not
+		/// necessarily mnNodeSize: fixed_hashtable_allocator allocates bucket overflows
+		/// directly from the overflow allocator and therefore frees them with their own
+		/// size instead of the node size.
+		///
+		void deallocate(void* p, size_t n)
 		{
 			#if EASTL_FIXED_SIZE_TRACKING_ENABLED
 				--mnCurrentSize;
@@ -531,7 +566,13 @@ namespace eastl
 				mpHead = ((Link*)p);
 			}
 			else
-				mOverflowAllocator.deallocate(p, (size_t)mnNodeSize);
+				mOverflowAllocator.deallocate(p, n);
+		}
+
+
+		void deallocate(void* p)
+		{
+			deallocate(p, (size_t)mnNodeSize);
 		}
 
 
@@ -862,17 +903,21 @@ namespace eastl
 
 		const overflow_allocator_type& get_overflow_allocator() const EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 
 		overflow_allocator_type& get_overflow_allocator() EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 
@@ -998,11 +1043,14 @@ namespace eastl
 
 		/// fixed_hashtable_allocator
 		///
-		/// Note that we are copying x.mpHead and mpBucketBuffer to our own fixed_pool. 
+		/// Note that we are copying x.mpNext and mpBucketBuffer to our own fixed_pool.
 		/// See the discussion above in fixed_node_allocator for important information about this.
+		/// We copy mpNext (the first never-yet-allocated node, i.e. the pool buffer base for
+		/// an unused pool) and not mpHead (the free list, which is NULL for an unused pool and
+		/// which points into the middle of the buffer as soon as nodes have been freed).
 		///
 		fixed_hashtable_allocator(const this_type& x)
-			: mPool(x.mPool.mpHead, kBufferSize, kNodeSize, kNodeAlignment, kNodeAlignmentOffset, x.mPool.mOverflowAllocator),
+			: mPool(x.mPool.mpNext, kBufferSize, kNodeSize, kNodeAlignment, kNodeAlignmentOffset, x.mPool.mOverflowAllocator),
 			  mpBucketBuffer(x.mpBucketBuffer)
 		{
 		}
@@ -1053,10 +1101,10 @@ namespace eastl
 		}
 
 
-		void deallocate(void* p, size_t)
+		void deallocate(void* p, size_t n)
 		{
 			if(p != mpBucketBuffer) // If we are freeing a node and not buckets...
-				mPool.deallocate(p);
+				mPool.deallocate(p, n); // Pass the real byte size, as overflow bucket arrays are not node-sized.
 		}
 
 
@@ -1177,11 +1225,14 @@ namespace eastl
 
 		/// fixed_hashtable_allocator
 		///
-		/// Note that we are copying x.mpHead and mpBucketBuffer to our own fixed_pool. 
+		/// Note that we are copying x.mpNext and mpBucketBuffer to our own fixed_pool.
 		/// See the discussion above in fixed_node_allocator for important information about this.
+		/// mpNext (unlike mpHead, which is the free list and is NULL until a node is freed) is
+		/// the pool buffer base for an unused pool, and so it is the only pointer that can be
+		/// used to re-derive a valid buffer location from a copied pool.
 		///
-		fixed_hashtable_allocator(const this_type& x)   // No need to copy the overflow allocator, because bEnableOverflow is false in this specialization.
-			: mPool(x.mPool.mpHead, kBufferSize, kNodeSize, kNodeAlignment, kNodeAlignmentOffset),
+		fixed_hashtable_allocator(const this_type& x) // No need to copy the overflow allocator, because bEnableOverflow is false in this specialization.
+			: mPool(x.mPool.mpNext, kBufferSize, kNodeSize, kNodeAlignment, kNodeAlignmentOffset),
 			  mpBucketBuffer(x.mpBucketBuffer)
 		{
 		}
@@ -1259,17 +1310,21 @@ namespace eastl
 
 		const overflow_allocator_type& get_overflow_allocator() const EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 
 		overflow_allocator_type& get_overflow_allocator() EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 		void set_overflow_allocator(const overflow_allocator_type& /*allocator*/)
@@ -1505,16 +1560,20 @@ namespace eastl
 
 		const overflow_allocator_type& get_overflow_allocator() const EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 		overflow_allocator_type& get_overflow_allocator() EA_NOEXCEPT
 		{
+			// We don't have an overflow allocator, so this function must never be called.
+			// We assert and return a dummy object; dereferencing a null pointer (which is what
+			// this function used to do) would be undefined behaviour.
 			EASTL_ASSERT(false);
-			overflow_allocator_type* pNULL = NULL;
-			return *pNULL; // This is not pretty, but it should never execute. This is here only to allow this to compile.
+			return Internal::GetOverflowAllocatorStub<overflow_allocator_type>();
 		}
 
 		void set_overflow_allocator(const overflow_allocator_type& /*allocator*/)
@@ -1599,7 +1658,9 @@ namespace eastl
 		static void swap(Container& a, Container& b)
 		{
 			EASTLAllocatorType allocator(*EASTLAllocatorDefault(), EASTL_TEMP_DEFAULT_NAME);
-			void* const pMemory = allocator.allocate(sizeof(a));
+			// The temporary must honour alignof(Container); a block-aligned-only allocation would
+			// place over-aligned containers at a misaligned address (undefined behaviour).
+			void* const pMemory = allocate_memory(allocator, sizeof(a), EASTL_ALIGN_OF(Container), 0);
 
 			if(pMemory)
 			{
@@ -1608,7 +1669,7 @@ namespace eastl
 				b = EASTL_MOVE(*pTemp);
 
 				pTemp->~Container();
-				allocator.deallocate(pMemory, sizeof(a));
+				EASTLFree(allocator, pMemory, sizeof(a));
 			}
 		}
 	};
