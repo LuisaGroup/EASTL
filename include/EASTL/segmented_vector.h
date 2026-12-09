@@ -9,6 +9,7 @@
 	#pragma once 
 #endif
 
+#include <EASTL/allocator.h>   // EASTLAllocatorType, the default Allocator template argument below
 #include <EASTL/internal/config.h>
 #include <EASTL/type_traits.h> // eastl::remove_const
 
@@ -52,9 +53,11 @@ namespace eastl
 	{
 	public:
         typedef segmented_vector_iterator<T, Count, Allocator>	this_type;
-		// Never const-qualified, even for the const iterator: the iterator does not write through it
-		// (mCurrent/mEnd carry the const qualification), and keeping one segment instantiation for
-		// both iterator flavours is what makes begin() const cast-free.
+		// Never const-qualified, even for the const iterator: this is deliberate. The iterator never
+		// writes through the segment (only mCurrent/mEnd, which do carry the const qualification, are
+		// used for element access), and keeping a single segment instantiation for both iterator
+		// flavours is what makes segmented_vector::begin() const cast-free. For the same reason the
+		// container itself requires a non-const T (see the static_assert in segmented_vector).
 		typedef segment<typename eastl::remove_const<T>::type, Count, Allocator>	segment_type;
 
         T*						operator->() const;
@@ -80,6 +83,15 @@ namespace eastl
         typedef Allocator													allocator_type;
 		typedef segmented_vector_iterator<const T, Count, Allocator>		const_iterator;
 		typedef segmented_vector_iterator<T, Count, Allocator>				iterator;
+
+		// segmented_vector::segment_type is segment<T, ...> (see the note in segment), i.e. the segment
+		// metadata has the same type in the mutable and in the const iterator. That only works because
+		// T is a plain value type here; a const container would need a const segment type and a
+		// converting iterator to keep element access const-correct. Rejecting it is intentional - use
+		// a segmented_vector<remove_const_t<T>> and its const member functions instead.
+		static_assert(!eastl::is_const<T>::value,
+			"segmented_vector<T> requires a non-const T; use segmented_vector<eastl::remove_const_t<T>> "
+			"and its const member functions for const access");
 
 
 								segmented_vector(const Allocator& allocator = Allocator());
@@ -337,15 +349,12 @@ namespace eastl
 	inline typename segmented_vector<T, Count, Allocator>::iterator
 	segmented_vector<T, Count, Allocator>::begin()
 	{
+		// All three members are always initialized: an iterator (and especially end()) is compared and
+		// copied, and it used to leave mEnd (and, for end(), mEnd/mSegment) uninitialized.
 		iterator i;
 		i.mSegment = mFirstSegment;
-		if (mFirstSegment)
-		{
-			i.mCurrent = mFirstSegment->begin();
-			i.mEnd = mFirstSegment->end();
-		}
-		else
-			i.mCurrent = 0;
+		i.mCurrent = mFirstSegment ? mFirstSegment->begin() : nullptr;
+		i.mEnd     = mFirstSegment ? mFirstSegment->end() : nullptr;
 		return i;
 	}
 
@@ -366,6 +375,8 @@ namespace eastl
 	{
 		iterator i;
 		i.mCurrent = 0;
+		i.mEnd = 0;
+		i.mSegment = 0;
 		return i;
 	}
 

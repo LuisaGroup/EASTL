@@ -455,15 +455,15 @@ namespace eastl
 		/// and nElementAdd is number of elements to be inserted. Do we need 
 		/// to increase bucket count? If so, return pair(true, n), where 
 		/// n is the new bucket count. If not, return pair(false, 0).
-		/// nBucketCount is current bucket count, nElementCount is current element count,
-		/// and nElementAdd is number of elements to be inserted. Do we need
-		/// to increase bucket count? If so, return pair(true, n), where
-		/// n is the new bucket count. If not, return pair(false, 0).
 		eastl::pair<bool, uint32_t>
 		GetRehashRequired(uint32_t nBucketCount, uint32_t nElementCount, uint32_t nElementAdd) const;
 
 		/// Updates mnNextResize for a bucket count that was chosen without going through
 		/// GetBucketCount()/GetNextBucketCount(), i.e. an explicit rehash(nBucketCount).
+		///
+		/// Note that hashtable only calls this for prime_rehash_policy; a user-supplied rehash policy
+		/// type must keep its own resize threshold in sync with the bucket counts that hashtable
+		/// assigns to it (rehash(), reserve() and rehash_policy() bypass GetRehashRequired()).
 		void SetNextResize(uint32_t nBucketCount) const;
 	};
 
@@ -1201,7 +1201,17 @@ namespace eastl
 		void        DoFreeNodes(node_type** pBucketArray, size_type);
 
 		node_type** DoAllocateBuckets(size_type n);
+		node_type** DoAllocateBucketArray(size_type n);
+		void        DoInitializeBuckets(node_type** pBucketArray, size_type n);
+		void        DoRelinkBuckets(node_type** pSourceBuckets, size_type nSourceBucketCount,
+		                            node_type** pDestBuckets, size_type nDestBucketCount);
 		void        DoFreeBuckets(node_type** pBucketArray, size_type n);
+
+		// The rehash temporary is a plain pointer array, never a bucket array: it must not come from
+		// mAllocator, because a fixed_hashtable_allocator would hand out the table's own bucket
+		// buffer again (see DoRehash). These two use the default allocator and are a matching pair.
+		static node_type** DoAllocateTemporaryBuckets(size_type n);
+		static void        DoFreeTemporaryBuckets(node_type** pBucketArray, size_type n);
 
 		template <bool bDeleteOnException, typename Enabled = bool_constant<bUniqueKeys>, ENABLE_IF_TRUETYPE(Enabled) = nullptr> // only enabled when keys are unique
 		eastl::pair<iterator, bool> DoInsertUniqueNode(const key_type& k, hash_code_t c, size_type n, node_type* pNodeNew);
@@ -1495,17 +1505,38 @@ namespace eastl
 		// caller asked for (and the nodes would stay owned by x's allocator). Steal x's buckets and
 		// nodes only when the two allocators are interchangeable; otherwise move the elements into
 		// nodes of our own and let x release its own nodes with its own allocator.
-		bool bEquivalentAllocators = false;
+		//
+		// The equivalence test and the swap() call share one `if constexpr`: hashtable::swap() compares
+		// allocators as well, so an allocator without operator== must instantiate neither of them and
+		// always take the element-wise path below.
 		if constexpr(eastl::has_equality_v<allocator_type>)
-			bEquivalentAllocators = (mAllocator == x.mAllocator);
-		if(bEquivalentAllocators)
-			swap(x);
-		else
 		{
-			for(iterator it = x.begin(); it != x.end(); ++it)
-				insert(eastl::move(*it));
-			x.clear();
+			if(mAllocator == x.mAllocator)
+			{
+				swap(x);
+				return;
+			}
 		}
+
+		#if EASTL_EXCEPTIONS_ENABLED
+			try
+			{
+		#endif
+				for(iterator it = x.begin(); it != x.end(); ++it)
+					insert(eastl::move(*it));
+				x.clear();
+		#if EASTL_EXCEPTIONS_ENABLED
+			}
+			catch(...)
+			{
+				// This object is not fully constructed yet, so ~hashtable() will not run and everything
+				// allocated by the partial move above would leak. x keeps ownership of the elements that
+				// were not moved from and stays valid.
+				clear();
+				DoFreeBuckets(mpBucketArray, mnBucketCount);
+				throw;
+			}
+		#endif
 	}
 
 
@@ -1680,16 +1711,90 @@ namespace eastl
 	template <typename K, typename V, typename A, typename EK, typename Eq,
 			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
 	typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::node_type**
-	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoAllocateBuckets(size_type n)
+	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoAllocateBucketArray(size_type n)
 	{
 		// We allocate one extra bucket to hold a sentinel, an arbitrary
 		// non-null pointer. Iterator increment relies on this.
+		//
+		// Note that this function does not touch the memory it returns: a fixed_hashtable_allocator
+		// (the allocator of every eastl::fixed_hash_* container) returns the table's own bucket
+		// buffer when the requested size fits it, so the caller must be able to detect that case
+		// before the live bucket heads are overwritten. Use DoInitializeBuckets() for that.
 		EASTL_ASSERT(n > 1); // We reserve an mnBucketCount of 1 for the shared gpEmptyBucketArray.
 		EASTL_CT_ASSERT(kHashtableAllocFlagBuckets == 0x00400000); // Currently we expect this to be so, because the allocator has a copy of this enum.
-		node_type** const pBucketArray = (node_type**)EASTLAllocAlignedFlags(mAllocator, (n + 1) * sizeof(node_type*), EASTL_ALIGN_OF(node_type*), 0, kHashtableAllocFlagBuckets);
+		return (node_type**)EASTLAllocAlignedFlags(mAllocator, (n + 1) * sizeof(node_type*), EASTL_ALIGN_OF(node_type*), 0, kHashtableAllocFlagBuckets);
+	}
+
+
+
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoInitializeBuckets(node_type** pBucketArray, size_type n)
+	{
 		//eastl::fill(pBucketArray, pBucketArray + n, (node_type*)NULL);
 		memset(pBucketArray, 0, n * sizeof(node_type*));
-		pBucketArray[n] = reinterpret_cast<node_type*>((uintptr_t)~0);
+		pBucketArray[n] = reinterpret_cast<node_type*>((uintptr_t)~0); // the trailing sentinel
+	}
+
+
+
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoRelinkBuckets(node_type** pSourceBuckets, size_type nSourceBucketCount,
+	                                                                            node_type** pDestBuckets, size_type nDestBucketCount)
+	{
+		// Moves every node of pSourceBuckets into pDestBuckets. The source entries are detached as
+		// their nodes are moved, so the caller must not use pSourceBuckets afterwards. pDestBuckets
+		// must be a different array than pSourceBuckets: relinking an array into itself loses nodes.
+		for(size_type i = 0; i < nSourceBucketCount; ++i)
+		{
+			node_type* pNode;
+
+			while((pNode = pSourceBuckets[i]) != NULL) // Using '!=' disables compiler warnings.
+			{
+				const size_type nNewBucketIndex = (size_type)bucket_index(pNode, (uint32_t)nDestBucketCount);
+
+				pSourceBuckets[i]             = pNode->mpNext;
+				pNode->mpNext                 = pDestBuckets[nNewBucketIndex];
+				pDestBuckets[nNewBucketIndex] = pNode;
+			}
+		}
+	}
+
+
+
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::node_type**
+	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoAllocateTemporaryBuckets(size_type n)
+	{
+		// A genuine temporary: the default allocator owns it, so it is released by DoFreeTemporaryBuckets()
+		// and never by mAllocator (which may hand out the table's own buffer).
+		EASTLAllocatorType temporaryAllocator(*EASTLAllocatorDefault());
+		void* const pMemory = EASTLAllocAlignedFlags(temporaryAllocator, (n + 1) * sizeof(node_type*), EASTL_ALIGN_OF(node_type*), 0, 0);
+		EASTL_ASSERT_MSG(pMemory != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
+		return (node_type**)pMemory;
+	}
+
+
+
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoFreeTemporaryBuckets(node_type** pBucketArray, size_type n)
+	{
+		EASTLAllocatorType temporaryAllocator(*EASTLAllocatorDefault());
+		EASTLFree(temporaryAllocator, pBucketArray, (n + 1) * sizeof(node_type*));
+	}
+
+
+
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::node_type**
+	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoAllocateBuckets(size_type n)
+	{
+		node_type** const pBucketArray = DoAllocateBucketArray(n); // mnBucketCount should always be >= 2.
+		DoInitializeBuckets(pBucketArray, n);
 		return pBucketArray;
 	}
 
@@ -1717,7 +1822,14 @@ namespace eastl
 		eastl::swap(mnBucketCount, x.mnBucketCount);
 		eastl::swap(mnElementCount, x.mnElementCount);
 
-		if (mAllocator != x.mAllocator) // If allocators are not equivalent...
+		// Keep every bucket array with the allocator that owns it. Allocators that are not
+		// equality-comparable cannot be tested for equivalence, so they are always swapped.
+		if constexpr(eastl::has_equality_v<allocator_type>)
+		{
+			if(!(mAllocator == x.mAllocator)) // If allocators are not equivalent...
+				eastl::swap(mAllocator, x.mAllocator);
+		}
+		else
 		{
 			eastl::swap(mAllocator, x.mAllocator);
 		}
@@ -1912,12 +2024,17 @@ namespace eastl
 		const size_type   n      = (size_type)bucket_index(k, c, (uint32_t)mnBucketCount);
 		size_type         result = 0;
 
-		// To do: Make a specialization for bU (unique keys) == true and take 
-		// advantage of the fact that the count will always be zero or one in that case. 
 		for(node_type* pNode = mpBucketArray[n]; pNode; pNode = pNode->mpNext)
 		{
 			if(compare(k, c, pNode))
+			{
 				++result;
+
+				// A unique-key table holds at most one element per key, so the rest of the chain
+				// cannot contain another match. The multimap/multiset case still counts them all.
+				if constexpr(bU)
+					break;
+			}
 		}
 		return result;
 	}
@@ -2690,16 +2807,33 @@ namespace eastl
 	eastl::pair<typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::iterator, bool>
 	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::insert_or_assign(const key_type& k, M&& obj)
 	{
-		auto iter = find(k);
-		if(iter == end())
+		// One hash and one probe (this is exactly what find() does). When the key is absent the node is
+		// then built in place and linked with the hash code and bucket index that were already computed;
+		// DoInsertUniqueNode only recomputes the index when it has to rehash. insert(value_type(...))
+		// recomputed the hash and probed the bucket a second time.
+		const NodeFindKeyData d = DoFindKeyData(k);
+
+		if(d.node == NULL)
 		{
-			return insert(value_type(piecewise_construct, eastl::forward_as_tuple(k), eastl::forward_as_tuple(eastl::forward<M>(obj))));
+			if constexpr(bU)
+			{
+				node_type* const pNodeNew = DoAllocateNode(piecewise_construct, eastl::forward_as_tuple(k),
+														   eastl::forward_as_tuple(eastl::forward<M>(obj)));
+				// The key argument of DoInsertUniqueNode is unused (it re-extracts the key from the node),
+				// so the node's own copy is passed: 'k' may already have been moved from above.
+				return DoInsertUniqueNode<true>(mExtractKey(pNodeNew->mValue), d.code, d.bucket_index, pNodeNew);
+			}
+			else
+			{
+				// Non-unique table: insert() returns an iterator there, so the pair is completed here
+				// (this instantiation did not compile at all before, insert_or_assign is only part of the
+				// unique-key container interfaces).
+				return eastl::pair<iterator, bool>(insert(value_type(piecewise_construct, eastl::forward_as_tuple(k), eastl::forward_as_tuple(eastl::forward<M>(obj)))), true);
+			}
 		}
-		else
-		{
-			iter->second = eastl::forward<M>(obj);
-			return {iter, false};
-		}
+
+		d.node->mValue.second = eastl::forward<M>(obj);
+		return eastl::pair<iterator, bool>(iterator(d.node, mpBucketArray + d.bucket_index), false);
 	}
 
 	template <typename K, typename V, typename A, typename EK, typename Eq,
@@ -2708,16 +2842,24 @@ namespace eastl
 	eastl::pair<typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::iterator, bool>
 	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::insert_or_assign(key_type&& k, M&& obj)
 	{
-		auto iter = find(k);
-		if(iter == end())
+		const NodeFindKeyData d = DoFindKeyData(k);
+
+		if(d.node == NULL)
 		{
-			return insert(value_type(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)), eastl::forward_as_tuple(eastl::forward<M>(obj))));
+			if constexpr(bU)
+			{
+				node_type* const pNodeNew = DoAllocateNode(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)),
+														   eastl::forward_as_tuple(eastl::forward<M>(obj)));
+				return DoInsertUniqueNode<true>(mExtractKey(pNodeNew->mValue), d.code, d.bucket_index, pNodeNew);
+			}
+			else
+			{
+				return eastl::pair<iterator, bool>(insert(value_type(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)), eastl::forward_as_tuple(eastl::forward<M>(obj)))), true);
+			}
 		}
-		else
-		{
-			iter->second = eastl::forward<M>(obj);
-			return {iter, false};
-		}
+
+		d.node->mValue.second = eastl::forward<M>(obj);
+		return eastl::pair<iterator, bool>(iterator(d.node, mpBucketArray + d.bucket_index), false);
 	}
 
 	template <typename K, typename V, typename A, typename EK, typename Eq,
@@ -2931,44 +3073,87 @@ namespace eastl
 			nNewBucketCount = 2;
 		}
 
-		node_type** const pBucketArray = DoAllocateBuckets(nNewBucketCount); // nNewBucketCount should always be >= 2.
+		if(nNewBucketCount == mnBucketCount)
+		{
+			// bucket_index() depends on nothing but the hash code and mnBucketCount, so rehashing to the
+			// current count cannot move a single node. Relinking anyway used to destroy the table on a
+			// fixed_hash_* container: DoAllocateBuckets() returns the table's own bucket buffer for a
+			// count that fits it, so the "new" array was the live array.
+			DoSyncNextResize(nNewBucketCount); // rehash()/reserve() do not go through GetRehashRequired()
+			return;
+		}
 
-		#if EASTL_EXCEPTIONS_ENABLED
-			try
-			{
-		#endif
-				node_type* pNode;
+		// Allocate the new bucket array without initializing it: it may be the array the table is
+		// already using (fixed_hashtable_allocator answers a request that fits the container with the
+		// container's own buffer), and zeroing it before the nodes have been relinked would wipe every
+		// bucket head, losing and leaking every element.
+		node_type** const pBucketArray = DoAllocateBucketArray(nNewBucketCount);
 
-				for(size_type i = 0; i < mnBucketCount; ++i)
+		if(pBucketArray != mpBucketArray) // The usual case: a fresh array that holds no live data.
+		{
+			DoInitializeBuckets(pBucketArray, nNewBucketCount);
+
+			#if EASTL_EXCEPTIONS_ENABLED
+				try
 				{
-					while((pNode = mpBucketArray[i]) != NULL) // Using '!=' disables compiler warnings.
-					{
-						const size_type nNewBucketIndex = (size_type)bucket_index(pNode, (uint32_t)nNewBucketCount);
+			#endif
+					DoRelinkBuckets(mpBucketArray, mnBucketCount, pBucketArray, nNewBucketCount);
 
-						mpBucketArray[i] = pNode->mpNext;
-						pNode->mpNext    = pBucketArray[nNewBucketIndex];
-						pBucketArray[nNewBucketIndex] = pNode;
-					}
+					DoFreeBuckets(mpBucketArray, mnBucketCount);
+					mnBucketCount = nNewBucketCount;
+					mpBucketArray = pBucketArray;
+					DoSyncNextResize(nNewBucketCount); // rehash()/reserve() do not go through GetRehashRequired()
+			#if EASTL_EXCEPTIONS_ENABLED
 				}
+				catch(...)
+				{
+					// A failure here means that a hash function threw an exception.
+					// We can't restore the previous state without calling the hash
+					// function again, so the only sensible recovery is to delete everything.
+					DoFreeNodes(pBucketArray, nNewBucketCount);
+					DoFreeBuckets(pBucketArray, nNewBucketCount);
+					DoFreeNodes(mpBucketArray, mnBucketCount); // also clears every bucket of the array we keep
+					mnElementCount = 0;
+					throw;
+				}
+			#endif
+		}
+		else // The allocator handed back the bucket array the table is using right now.
+		{
+			// Relink through a separate temporary pointer array: the live bucket heads have to stay
+			// readable until every node has been moved to its new bucket. A throw from the temporary
+			// allocation leaves the table untouched (nothing has been modified yet).
+			node_type** const pTemporaryBuckets = DoAllocateTemporaryBuckets(nNewBucketCount);
+			DoInitializeBuckets(pTemporaryBuckets, nNewBucketCount);
 
-				DoFreeBuckets(mpBucketArray, mnBucketCount);
-				mnBucketCount = nNewBucketCount;
-				mpBucketArray = pBucketArray;
-				DoSyncNextResize(nNewBucketCount); // rehash()/reserve() do not go through GetRehashRequired()
-		#if EASTL_EXCEPTIONS_ENABLED
-			}
-			catch(...)
-			{
-				// A failure here means that a hash function threw an exception.
-				// We can't restore the previous state without calling the hash
-				// function again, so the only sensible recovery is to delete everything.
-				DoFreeNodes(pBucketArray, nNewBucketCount);
-				DoFreeBuckets(pBucketArray, nNewBucketCount);
-				DoFreeNodes(mpBucketArray, mnBucketCount);
-				mnElementCount = 0;
-				throw;
-			}
-		#endif
+			#if EASTL_EXCEPTIONS_ENABLED
+				try
+				{
+			#endif
+					DoRelinkBuckets(mpBucketArray, mnBucketCount, pTemporaryBuckets, nNewBucketCount);
+
+					// The completed array is copied into the table's own buffer, which stays the table's
+					// bucket array: it is not a temporary and must not be freed (nor double freed).
+					memcpy(mpBucketArray, pTemporaryBuckets, (nNewBucketCount + 1) * sizeof(node_type*));
+					DoFreeTemporaryBuckets(pTemporaryBuckets, nNewBucketCount);
+
+					mnBucketCount = nNewBucketCount;
+					DoSyncNextResize(nNewBucketCount); // rehash()/reserve() do not go through GetRehashRequired()
+			#if EASTL_EXCEPTIONS_ENABLED
+				}
+				catch(...)
+				{
+					// Same recovery as above. The nodes are split between the temporary array (already
+					// relinked) and the table's own buffer (not reached yet), and the table keeps its
+					// own buffer, so only the temporary is released here.
+					DoFreeNodes(pTemporaryBuckets, nNewBucketCount);
+					DoFreeTemporaryBuckets(pTemporaryBuckets, nNewBucketCount);
+					DoFreeNodes(mpBucketArray, mnBucketCount); // also clears every bucket of the array we keep
+					mnElementCount = 0;
+					throw;
+				}
+			#endif
+		}
 	}
 
 

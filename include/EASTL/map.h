@@ -12,6 +12,14 @@
 #include <EASTL/functional.h>
 #include <EASTL/utility.h>
 
+#if EASTL_EXCEPTIONS_ENABLED
+	// map::at() throws std::out_of_range for a missing key, but this header never included the
+	// declaration: it used to compile only because some other header happened to pull it in.
+	EA_DISABLE_ALL_VC_WARNINGS();
+	#include <stdexcept> // std::out_of_range
+	EA_RESTORE_ALL_VC_WARNINGS();
+#endif
+
 #if defined(EA_PRAGMA_ONCE_SUPPORTED)
 	#pragma once // Some compilers (e.g. VC++) benefit significantly from using this. We've measured 3-4% build speed improvements in apps as a result.
 #endif

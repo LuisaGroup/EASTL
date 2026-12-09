@@ -1201,16 +1201,41 @@ namespace eastl
 	eastl::pair<typename rbtree<K, V, C, A, E, bM, bU>::iterator, bool>
 	rbtree<K, V, C, A, E, bM, bU>::insert_or_assign(const key_type& k, M&& obj)
 	{
-		auto iter = find(k);
-
-		if(iter == end())
+		if constexpr(bU)
 		{
-			return insert(value_type(piecewise_construct, eastl::forward_as_tuple(k), eastl::forward_as_tuple(eastl::forward<M>(obj))));
+			// Single tree walk: DoGetKeyInsertionPositionUniqueKeys reports both the position of an
+			// equivalent element and whether the key is absent, which is all the assignment or the
+			// insertion below needs. find() + insert() walked the tree twice.
+			bool canInsert;
+			rbtree_node_base* pPosition = DoGetKeyInsertionPositionUniqueKeys(canInsert, k);
+
+			if(canInsert)
+			{
+				node_type* const pNodeNew = DoCreateNode(piecewise_construct, eastl::forward_as_tuple(k),
+														 eastl::forward_as_tuple(eastl::forward<M>(obj)));
+				return eastl::pair<iterator, bool>(DoInsertValueImpl(pPosition, false, k, pNodeNew), true);
+			}
+
+			iterator iter(pPosition);
+			iter->second = eastl::forward<M>(obj);
+			return eastl::pair<iterator, bool>(iter, false);
 		}
 		else
 		{
-			iter->second = eastl::forward<M>(obj);
-			return {iter, false};
+			auto iter = find(k);
+
+			if(iter == end())
+			{
+				// Non-unique tree: insert() returns an iterator there, so the pair is completed here
+				// (this instantiation did not compile before; insert_or_assign is only part of the
+				// unique-key container interfaces).
+				return eastl::pair<iterator, bool>(insert(value_type(piecewise_construct, eastl::forward_as_tuple(k), eastl::forward_as_tuple(eastl::forward<M>(obj)))), true);
+			}
+			else
+			{
+				iter->second = eastl::forward<M>(obj);
+				return {iter, false};
+			}
 		}
 	}
 
@@ -1219,16 +1244,38 @@ namespace eastl
 	eastl::pair<typename rbtree<K, V, C, A, E, bM, bU>::iterator, bool>
 	rbtree<K, V, C, A, E, bM, bU>::insert_or_assign(key_type&& k, M&& obj)
 	{
-		auto iter = find(k);
-
-		if(iter == end())
+		if constexpr(bU)
 		{
-			return insert(value_type(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)), eastl::forward_as_tuple(eastl::forward<M>(obj))));
+			bool canInsert;
+			rbtree_node_base* pPosition = DoGetKeyInsertionPositionUniqueKeys(canInsert, k);
+
+			if(canInsert)
+			{
+				node_type* const pNodeNew = DoCreateNode(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)),
+														 eastl::forward_as_tuple(eastl::forward<M>(obj)));
+				// The node owns the only copy of the key now ('k' was moved from), so the side of the
+				// insertion is decided from the node's key.
+				extract_key extractKey;
+				return eastl::pair<iterator, bool>(DoInsertValueImpl(pPosition, false, extractKey(pNodeNew->mValue), pNodeNew), true);
+			}
+
+			iterator iter(pPosition);
+			iter->second = eastl::forward<M>(obj);
+			return eastl::pair<iterator, bool>(iter, false);
 		}
 		else
 		{
-			iter->second = eastl::forward<M>(obj);
-			return {iter, false};
+			auto iter = find(k);
+
+			if(iter == end())
+			{
+				return eastl::pair<iterator, bool>(insert(value_type(piecewise_construct, eastl::forward_as_tuple(eastl::move(k)), eastl::forward_as_tuple(eastl::forward<M>(obj)))), true);
+			}
+			else
+			{
+				iter->second = eastl::forward<M>(obj);
+				return {iter, false};
+			}
 		}
 	}
 
@@ -1362,13 +1409,19 @@ namespace eastl
 	rbtree<K, V, C, A, E, bM, bU>::DoInsertValue(true_type, value_type&& value)
 	{
 		extract_key extractKey;
-		key_type    key(extractKey(value));
-		bool        canInsert;
+		// Search with a reference to the value's own key: the search only reads the tree, so the reference
+		// stays valid (and 'value' is still intact) until the insertion is decided. Copying the key into a
+		// local, as this used to do, costs a full key copy - a heap allocation for a string key.
+		const key_type& key(extractKey(value));
+		bool canInsert;
 		rbtree_node_base*  pPosition = DoGetKeyInsertionPositionUniqueKeys(canInsert, key);
 
 		if(canInsert)
 		{
-			const iterator itResult(DoInsertValueImpl(pPosition, false, key, eastl::move(value)));
+			// 'value' is moved into the new node here, so 'key' must not be read afterwards. The node holds
+			// an equivalent key, and the side of the insertion is decided from that copy.
+			node_type* const pNodeNew = DoCreateNode(eastl::move(value));
+			const iterator itResult(DoInsertValueImpl(pPosition, false, extractKey(pNodeNew->mValue), pNodeNew));
 			return pair<iterator, bool>(itResult, true);
 		}
 
@@ -1377,14 +1430,15 @@ namespace eastl
 
 
 	template <typename K, typename V, typename C, typename A, typename E, bool bM, bool bU>
-	typename rbtree<K, V, C, A, E, bM, bU>::iterator 
+	typename rbtree<K, V, C, A, E, bM, bU>::iterator
 	rbtree<K, V, C, A, E, bM, bU>::DoInsertValue(false_type, value_type&& value)
 	{
 		extract_key extractKey;
-		key_type    key(extractKey(value));
+		const key_type& key(extractKey(value)); // see the unique-keys overload above
 		rbtree_node_base*  pPosition = DoGetKeyInsertionPositionNonuniqueKeys(key);
 
-		return DoInsertValueImpl(pPosition, false, key, eastl::move(value));
+		node_type* const pNodeNew = DoCreateNode(eastl::move(value)); // 'value' is moved from here on, so the key is taken from the node
+		return DoInsertValueImpl(pPosition, false, extractKey(pNodeNew->mValue), pNodeNew);
 	}
 
 
@@ -1662,14 +1716,16 @@ namespace eastl
 		// a forced insertion position for the value when possible.
 
 		extract_key extractKey;
-		key_type    key(extractKey(value));
+		const key_type& key(extractKey(value)); // the hint search only reads the tree, so this reference stays valid
 		bool        bForceToLeft;
 		rbtree_node_base*  pPosition = DoGetKeyInsertionPositionUniqueKeysHint(position, bForceToLeft, key);
 
 		if(pPosition)
-			return DoInsertValueImpl(pPosition, bForceToLeft, key, eastl::move(value));
-		else
-			return DoInsertValue(has_unique_keys_type(), eastl::move(value)).first;
+		{
+			node_type* const pNodeNew = DoCreateNode(eastl::move(value)); // 'value' is moved from here on, so the key is taken from the node
+			return DoInsertValueImpl(pPosition, bForceToLeft, extractKey(pNodeNew->mValue), pNodeNew);
+		}
+		return DoInsertValue(has_unique_keys_type(), eastl::move(value)).first;
 	}
 
 
@@ -1682,14 +1738,16 @@ namespace eastl
 		// We follow the same approach as SGI STL/STLPort and use the position as
 		// a forced insertion position for the value when possible.
 		extract_key extractKey;
-		key_type    key(extractKey(value));
+		const key_type& key(extractKey(value)); // see the unique-keys overload above
 		bool        bForceToLeft;
 		rbtree_node_base*  pPosition = DoGetKeyInsertionPositionNonuniqueKeysHint(position, bForceToLeft, key);
 
 		if(pPosition)
-			return DoInsertValueImpl(pPosition, bForceToLeft, key, eastl::move(value));
-		else
-			return DoInsertValue(has_unique_keys_type(), eastl::move(value));
+		{
+			node_type* const pNodeNew = DoCreateNode(eastl::move(value)); // 'value' is moved from here on, so the key is taken from the node
+			return DoInsertValueImpl(pPosition, bForceToLeft, extractKey(pNodeNew->mValue), pNodeNew);
+		}
+		return DoInsertValue(has_unique_keys_type(), eastl::move(value));
 	}
 
 

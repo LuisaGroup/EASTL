@@ -45,7 +45,7 @@
 
 EA_DISABLE_ALL_VC_WARNINGS()
 #include <stddef.h>
-#include <stdlib.h> // std::abort, used by the fatal length-error path below
+#include <cstdlib> // std::abort, used by the fatal length-error path below
 
 #include <new>
 
@@ -1131,7 +1131,14 @@ namespace eastl
 	inline void vector<T, Allocator>::push_back(const value_type& value)
 	{
 		if (mpEnd < internalCapacityPtr())
-			::new ((void*)mpEnd++) value_type(value);
+		{
+			// Construct first, advance the end only afterwards: this used to be `mpEnd++` inside the
+			// placement new, so a throwing copy constructor left the size incremented and an
+			// unconstructed slot inside the container (a "phantom" element). DoInsertValueEnd() below
+			// already gives this guarantee, and the hashtable/priority_queue callers rely on it.
+			::new ((void*)mpEnd) value_type(value);
+			++mpEnd;
+		}
 		else
 			DoInsertValueEnd(value);
 	}
@@ -1141,7 +1148,10 @@ namespace eastl
 	inline void vector<T, Allocator>::push_back(value_type&& value)
 	{
 		if (mpEnd < internalCapacityPtr())
-			::new ((void*)mpEnd++) value_type(eastl::move(value));
+		{
+			::new ((void*)mpEnd) value_type(eastl::move(value)); // see push_back(const value_type&)
+			++mpEnd;
+		}
 		else
 			DoInsertValueEnd(eastl::move(value));
 	}
@@ -1151,7 +1161,10 @@ namespace eastl
 	inline typename vector<T, Allocator>::reference vector<T, Allocator>::push_back()
 	{
 		if (mpEnd < internalCapacityPtr())
-			::new ((void*)mpEnd++) value_type();
+		{
+			::new ((void*)mpEnd) value_type(); // see push_back(const value_type&)
+			++mpEnd;
+		}
 		else // Note that in this case we create a temporary, which is less desirable.
 			DoInsertValueEnd(value_type());
 
@@ -1165,8 +1178,10 @@ namespace eastl
 		if (mpEnd == internalCapacityPtr())
 		{
 			// Grow geometrically (same policy as the other growth paths); asking for exactly
-			// size + 1 here would make repeated calls O(N^2).
-			DoGrow(GetNewCapacity(size_type(mpEnd - mpBegin)));
+			// size + 1 here would make repeated calls O(N^2). DoGetNewSize also rejects a full
+			// vector at max_size(): GetNewCapacity() alone saturates there, DoGrow() would then
+			// find n <= capacity and not reallocate, and the mpEnd++ below would write past the end.
+			DoGrow(DoGetNewSize(size_type(mpEnd - mpBegin), 1));
 		}
 
 		return mpEnd++;
@@ -1935,7 +1950,24 @@ namespace eastl
 	{
 		pointer const pNewData = DoAllocate(n);
 
+		// Moving the existing elements can throw (value_type has a throwing move ctor and no copy
+		// ctor). *this is fully constructed, so the old buffer stays owned by it, but nothing else
+		// refers to the new buffer: without the handler below it would leak.
+#if EASTL_EXCEPTIONS_ENABLED
+		pointer pNewEnd = pNewData;
+		try
+		{
+			pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
+		}
+		catch (...)
+		{
+			eastl::destruct(pNewData, pNewEnd);
+			DoFree(pNewData, n);
+			throw;
+		}
+#else
 		pointer pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
+#endif
 
 		eastl::destruct(mpBegin, mpEnd);
 		DoFree(mpBegin, (size_type)(internalCapacityPtr() - mpBegin));
@@ -2022,6 +2054,11 @@ namespace eastl
 			try
 			{
 				pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
+				// The default construction of the n appended elements can throw too, and it has to run
+				// inside this handler: it used to sit after it, so a throwing default ctor leaked the new
+				// buffer. The helper destroys the elements it already constructed before rethrowing, so
+				// the handler below only has to destroy the moved range.
+				eastl::uninitialized_default_fill_n(pNewEnd, n);
 			}
 			catch (...)
 			{
@@ -2031,9 +2068,9 @@ namespace eastl
 			}
 #else
 			pointer pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
+			eastl::uninitialized_default_fill_n(pNewEnd, n);
 #endif
 
-			eastl::uninitialized_default_fill_n(pNewEnd, n);
 			pNewEnd += n;
 
 			eastl::destruct(mpBegin, mpEnd);
@@ -2160,18 +2197,22 @@ namespace eastl
 		pointer const pNewValue = pNewData + nPrevSize;
 
 #if EASTL_EXCEPTIONS_ENABLED
-		::new ((void*)pNewValue) value_type(eastl::forward<Args>(args)...);
-
 		pointer pNewEnd = pNewData;
+		bool bValueConstructed = false;
 		try
 		{
+			// The appended element is constructed first (see above) and its construction may throw by
+			// itself: it has to be inside the handler, otherwise the new buffer would leak.
+			::new ((void*)pNewValue) value_type(eastl::forward<Args>(args)...);
+			bValueConstructed = true;
 			for (pointer p = mpBegin; p != mpEnd; ++p, ++pNewEnd)
 				::new ((void*)pNewEnd) value_type(eastl::move_if_noexcept(*p));
 		}
 		catch (...)
 		{
 			eastl::destruct(pNewData, pNewEnd);
-			eastl::destruct(pNewValue, pNewValue + 1);
+			if(bValueConstructed) // destroy the appended element only if it was fully constructed
+				eastl::destruct(pNewValue, pNewValue + 1);
 			DoFree(pNewData, nNewSize);
 			throw;
 		}

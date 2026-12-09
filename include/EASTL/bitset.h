@@ -28,11 +28,46 @@
 #include <EASTL/algorithm.h>
 
 EA_DISABLE_ALL_VC_WARNINGS();
-
 #include <stddef.h>
 #include <string.h>
-
 EA_RESTORE_ALL_VC_WARNINGS();
+
+/// EASTL_BITSET_MSVC_POPCOUNT
+///
+/// Selects the implementation of eastl::BitsetPopcount: 1 uses the MSVC popcount intrinsics
+/// (__popcnt16/__popcnt/__popcnt64), which compile to a single POPCNT instruction - several times
+/// faster than the branch-free bit tricks in eastl::BitsetCountBits - and 0 uses those bit tricks.
+///
+/// POPCNT is not part of the x86-64 baseline (it arrived with SSE4.2), so the intrinsics must not be
+/// an unconditional hardware requirement. The default is therefore 1 only when this translation unit
+/// is compiled for AVX or better (/arch:AVX* on MSVC implies SSE4.2 and hence POPCNT) on an x86/x64
+/// MSVC target, and 0 for every other build - including one that has to keep working on a
+/// pre-SSE4.2 CPU. A build without AVX whose target CPUs are known to implement POPCNT can opt in by
+/// defining this macro to 1 (e.g. /DEASTL_BITSET_MSVC_POPCOUNT_ENABLED=1), and an AVX build that must
+/// not emit POPCNT can define it to 0. The macro is only defaulted here when the user did not define
+/// it, and it is never redefined.
+///
+/// EASTL_BITSET_DISABLE_POPCOUNT_INTRINSIC (defined to 1) is the "never use the intrinsics" switch and
+/// is equivalent to EASTL_BITSET_MSVC_POPCOUNT_ENABLED=0. ARM/ARM64 and non-MSVC compilers always use
+/// the portable implementation (their compilers lower it to CNT/POPCNT where they can).
+#if !defined(EASTL_BITSET_MSVC_POPCOUNT_ENABLED)
+	#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) \
+		&& (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)) \
+		&& !defined(EASTL_BITSET_DISABLE_POPCOUNT_INTRINSIC)
+		#define EASTL_BITSET_MSVC_POPCOUNT_ENABLED 1
+	#else
+		#define EASTL_BITSET_MSVC_POPCOUNT_ENABLED 0
+	#endif
+#endif
+
+#if EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+	#if !defined(_MSC_VER) || (!defined(_M_X64) && !defined(_M_IX86))
+		#error "EASTL_BITSET_MSVC_POPCOUNT_ENABLED selects the MSVC __popcnt16/__popcnt/__popcnt64 intrinsics, which only exist on MSVC x86/x64"
+	#endif
+	EA_DISABLE_ALL_VC_WARNINGS();
+	#include <intrin.h> // __popcnt16, __popcnt, __popcnt64
+	EA_RESTORE_ALL_VC_WARNINGS();
+#endif
 
 #if EASTL_EXCEPTIONS_ENABLED
 	EA_DISABLE_ALL_VC_WARNINGS();
@@ -479,6 +514,57 @@ namespace eastl
 	}
 
 
+	/// BitsetPopcount
+	///
+	/// Returns the number of set bits of one bitset word. Uses the MSVC popcount intrinsics when they are
+	/// enabled (see EASTL_BITSET_MSVC_POPCOUNT above) and the BitsetCountBits bit tricks otherwise.
+	///
+	/// The overload set matches BitsetCountBits, but the bitset code always calls it with an explicit
+	/// uint64_t argument: a bitset can be instantiated with any unsigned word type (unsigned long,
+	/// unsigned short, ...), and for those a call with the word as-is would be ambiguous between the
+	/// overloads below (the same ambiguity the NW == 2 count() had with BitsetCountBits).
+	///
+	inline uint32_t BitsetPopcount(uint64_t x)
+	{
+		#if EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			#if defined(_M_X64)
+				return (uint32_t)__popcnt64(x);
+			#else
+				return (uint32_t)(__popcnt((uint32_t)x) + __popcnt((uint32_t)(x >> 32))); // __popcnt64 is x64-only
+			#endif
+		#else
+			return BitsetCountBits(x);
+		#endif
+	}
+
+	inline uint32_t BitsetPopcount(uint32_t x)
+	{
+		#if EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			return (uint32_t)__popcnt(x);
+		#else
+			return BitsetCountBits(x);
+		#endif
+	}
+
+	inline uint32_t BitsetPopcount(uint16_t x)
+	{
+		#if EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			return (uint32_t)__popcnt16(x);
+		#else
+			return BitsetCountBits(x);
+		#endif
+	}
+
+	inline uint32_t BitsetPopcount(uint8_t x)
+	{
+		#if EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			return (uint32_t)__popcnt16(x);
+		#else
+			return BitsetCountBits(x);
+		#endif
+	}
+
+
 	// const static char kBitsPerUint16[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
 	#define EASTL_BITSET_COUNT_STRING "\0\1\1\2\1\2\2\3\1\2\2\3\2\3\3\4"
 
@@ -869,9 +955,9 @@ namespace eastl
 				#endif
 			#elif defined(__GNUC__) && (__GNUC__ < 3)
 				n +=  BitsetCountBits(mWord[i]); // GCC 2.x compiler inexplicably blows up on the code below.
+			#elif EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+				n += (size_type)BitsetPopcount((uint64_t)mWord[i]); // One POPCNT instruction per word.
 			#else
-				// todo: use __popcnt16, __popcnt, __popcnt64 for msvc builds
-				// https://msdn.microsoft.com/en-us/library/bb385231(v=vs.140).aspx
 				for(word_type w = mWord[i]; w; w >>= 4)
 					n += EASTL_BITSET_COUNT_STRING[w & 0xF];
 
@@ -1232,6 +1318,8 @@ EA_RESTORE_GCC_WARNING()
 			#endif
 		#elif defined(__GNUC__) && (__GNUC__ < 3)
 			return BitsetCountBits(mWord[0]); // GCC 2.x compiler inexplicably blows up on the code below.
+		#elif EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			return (size_type)BitsetPopcount((uint64_t)mWord[0]);
 		#else
 			size_type n = 0;
 			for(word_type w = mWord[0]; w; w >>= 4)
@@ -1536,8 +1624,10 @@ EA_RESTORE_GCC_WARNING()
 				return (size_type)__builtin_popcountll(mWord[0]) + (size_type)__builtin_popcountll(mWord[1]);
 			#endif
 
+		#elif EASTL_BITSET_MSVC_POPCOUNT_ENABLED
+			return (size_type)(BitsetPopcount((uint64_t)mWord[0]) + BitsetPopcount((uint64_t)mWord[1]));
 		#else
-			return BitsetCountBits(mWord[0]) + BitsetCountBits(mWord[1]);
+			return BitsetCountBits((uint64_t)mWord[0]) + BitsetCountBits((uint64_t)mWord[1]);
 		#endif
 	}
 

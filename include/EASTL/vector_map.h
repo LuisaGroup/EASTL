@@ -286,12 +286,18 @@ namespace eastl
 		// sorting the container once when all elements are contained. This was done to clarify
 		// the intent of code by leaving a trace that a manual call to sort is required.
 		// 
-		template <typename... Args> decltype(auto) push_back_unsorted(Args&&... args)    
+		template <typename... Args> decltype(auto) push_back_unsorted(Args&&... args)
 			{ return base_type::push_back(eastl::forward<Args>(args)...); }
-		template <typename... Args> decltype(auto) emplace_back_unsorted(Args&&... args) 
+		template <typename... Args> decltype(auto) emplace_back_unsorted(Args&&... args)
 			{ return base_type::emplace_back(eastl::forward<Args>(args)...); }
 
+	private:
+		// Inserts one element of a range, preferring the position that the previous insertion produced.
+		// Used by insert(InputIterator, InputIterator); see the definition for the details.
+		template <typename P>
+		iterator DoInsertRangeElement(iterator hint, P&& otherValue);
 	}; // vector_map
+	///////////////////////////////////////////////////////////////////////
 
 
 
@@ -585,16 +591,55 @@ namespace eastl
 	template <typename InputIterator>
 	inline void vector_map<K, T, C, A, RAC>::insert(InputIterator first, InputIterator last)
 	{
-		// To consider: Improve the speed of this by getting the length of the 
-		//              input range and resizing our container to that size
-		//              before doing the insertions. We can't use reserve
-		//              because we don't know if we are using a vector or not.
-		//              Alternatively, force the user to do the reservation.
-		// To consider: When inserting values that come from a container
-		//              like this container, use the property that they are 
-		//              known to be sorted and speed up the inserts here.
+		// To consider: Improve the speed of this by getting the length of the
+		// input range and resizing our container to that size
+		// before doing the insertions. We can't use reserve
+		// because we don't know if we are using a vector or not.
+		// Alternatively, force the user to do the reservation.
+		//
+		// Bulk-appending the range and sorting it once afterwards would be faster still, but it would
+		// reorder the existing elements and, if the sort itself threw, the container would be left
+		// unsorted, i.e. with a broken invariant. Inserting one element at a time keeps the sorted
+		// invariant at every point, keeps the "first value wins" rule for equal keys, and keeps the
+		// same per-element exception behaviour as before.
+		//
+		// What is removed here is the per-element search and vector shift for ascending input: the
+		// position produced by the previous insertion is offered as a hint, which the hinted insert
+		// verifies in constant time and ignores (falling back to a regular insert) when it does not
+		// apply. An ascending range - inserting from a sorted container or from a sorted array -
+		// therefore becomes a sequence of appends instead of O(N) lower_bound searches plus O(N)
+		// element shifts each.
+		iterator hint(end());
+
 		for(; first != last; ++first)
-			insert(*first);
+			hint = DoInsertRangeElement(hint, *first) + 1; // the next element sorts after the one just inserted
+	}
+
+
+	template <typename K, typename T, typename C, typename A, typename RAC>
+	template <typename P>
+	inline typename vector_map<K, T, C, A, RAC>::iterator
+	vector_map<K, T, C, A, RAC>::DoInsertRangeElement(iterator hint, P&& otherValue)
+	{
+		value_type value(eastl::forward<P>(otherValue)); // the single construction insert(P&&) would perform
+
+		// Same test the hinted insert uses: the hint applies only when the element sorts strictly
+		// between its two neighbours, so an incorrect guess costs two comparisons and nothing else.
+		if((hint == end()) || value_compare::operator()(value, *hint))
+		{
+			if((hint == begin()) || value_compare::operator()(*(hint - 1), value))
+				return base_type::insert(hint, eastl::move(value));
+		}
+
+		// The hint did not apply (unsorted input, or an element that is already present): do what
+		// insert(value_type&&) does, inline, so that the element constructed above is not moved into
+		// yet another value_type first.
+		const iterator itLB(lower_bound(value.first));
+
+		if((itLB != end()) && !value_compare::operator()(value, *itLB))
+			return itLB; // the key is already present; insert() keeps the existing element
+
+		return base_type::insert(itLB, eastl::move(value));
 	}
 
 

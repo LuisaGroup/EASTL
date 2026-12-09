@@ -27,6 +27,7 @@
 #include <EASTL/heap.h>
 #include <EASTL/functional.h>
 #include <EASTL/initializer_list.h>
+#include <EASTL/type_traits.h> // is_detected, needed by emplace's in-place construction detection
 #include <stddef.h>
 
 // 4530 - C++ exception handler used, but unwind semantics are not enabled. Specify /EHsc
@@ -55,6 +56,18 @@ namespace eastl
 	#ifndef EASTL_PRIORITY_QUEUE_DEFAULT_ALLOCATOR
 		#define EASTL_PRIORITY_QUEUE_DEFAULT_ALLOCATOR allocator_type(EASTL_PRIORITY_QUEUE_DEFAULT_NAME)
 	#endif
+
+
+	namespace internal
+	{
+		/// priority_queue_emplace_back_t
+		///
+		/// The expression that constructs a container element in place. priority_queue::emplace uses it to
+		/// detect whether the container can do so: eastl::vector and eastl::deque can, a user-supplied
+		/// container that only implements the push_back the adapter requires cannot.
+		template <typename Container, typename... Args>
+		using priority_queue_emplace_back_t = decltype(eastl::declval<Container&>().emplace_back(eastl::declval<Args>()...));
+	}
 
 
 
@@ -191,6 +204,10 @@ namespace eastl
 		
 		bool validate() const;
 
+	private:
+		template <class... Args>
+		void DoEmplace(Args&&... args);
+
 	}; // class priority_queue
 
 
@@ -307,10 +324,15 @@ namespace eastl
 	template <typename T, typename Container, typename Compare>
 	inline void priority_queue<T, Container, Compare>::push(const value_type& value)
 	{
+		// The append is outside the handler for the same reason as in emplace(): a failing element copy
+		// (throwing copy constructor, or a failed allocation) leaves the container exactly as it was, so
+		// the queue must be preserved. Only a throwing comparison during the sift can leave the heap
+		// invariant broken, and that is the case in which the adapter is emptied.
+		c.push_back(value);
+
 		#if EASTL_EXCEPTIONS_ENABLED
 			try
 			{
-				c.push_back(value);
 				eastl::push_heap(c.begin(), c.end(), comp);
 			}
 			catch(...)
@@ -319,7 +341,6 @@ namespace eastl
 				throw;
 			}
 		#else
-			c.push_back(value);
 			eastl::push_heap(c.begin(), c.end(), comp);
 		#endif
 	}
@@ -328,10 +349,13 @@ namespace eastl
 	template <typename T, typename Container, typename Compare>
 	inline void priority_queue<T, Container, Compare>::push(value_type&& value)
 	{
+		// See push(const value_type&): the append stays outside the handler so that a failing move
+		// leaves the queue unchanged, and only a throwing comparison during the sift empties it.
+		c.push_back(eastl::move(value));
+
 		#if EASTL_EXCEPTIONS_ENABLED
 			try
 			{
-				c.push_back(eastl::move(value));
 				eastl::push_heap(c.begin(), c.end(), comp);
 			}
 			catch(...)
@@ -340,7 +364,6 @@ namespace eastl
 				throw;
 			}
 		#else
-			c.push_back(eastl::move(value));
 			eastl::push_heap(c.begin(), c.end(), comp);
 		#endif
 	}
@@ -348,9 +371,44 @@ namespace eastl
 
 	template <typename T, typename Container, typename Compare>
 	template <class... Args>
+	inline void priority_queue<T, Container, Compare>::DoEmplace(Args&&... args)
+	{
+		// C++11 23.6.4/1 says emplace constructs the element in the container (c.emplace_back(args...)).
+		// Containers that provide emplace_back are forwarded to directly: no value_type temporary is
+		// constructed and no extra move is needed. Containers that only provide the push_back the adapter
+		// requires fall back to constructing the temporary, exactly as before.
+		if constexpr (eastl::is_detected_v<eastl::internal::priority_queue_emplace_back_t, container_type, Args&&...>)
+			c.emplace_back(eastl::forward<Args>(args)...);
+		else
+			c.push_back(value_type(eastl::forward<Args>(args)...));
+	}
+
+
+	template <typename T, typename Container, typename Compare>
+	template <class... Args>
 	inline void priority_queue<T, Container, Compare>::emplace(Args&&... args)
 	{
-		push(value_type(eastl::forward<Args>(args)...)); // The C++11 Standard 23.6.4/1 states that c.emplace is used, but also declares that c doesn't need to have an emplace function.
+		// The element is appended first and then sifted into the heap, exactly like push() does.
+		//
+		// The append is deliberately outside the handler below: a throwing element construction then
+		// leaves the container as it was, so the queue is preserved - the same guarantee push() gives.
+		// The handler only covers the sift, where a throwing comparison leaves the heap invariant broken;
+		// that is the case in which the adapter is emptied.
+		DoEmplace(eastl::forward<Args>(args)...);
+
+		#if EASTL_EXCEPTIONS_ENABLED
+			try
+			{
+				eastl::push_heap(c.begin(), c.end(), comp);
+			}
+			catch(...)
+			{
+				c.clear();
+				throw;
+			}
+		#else
+			eastl::push_heap(c.begin(), c.end(), comp);
+		#endif
 	}
 
 

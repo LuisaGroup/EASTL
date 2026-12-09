@@ -1010,6 +1010,28 @@ namespace eastl
 
 
 		///////////////////////////////////////////////////////////////
+		// is_fixed_pool_allocator
+		//
+		// Detects EASTL's fixed-pool allocators: fixed_node_allocator,
+		// fixed_hashtable_allocator and fixed_vector_allocator, i.e. the
+		// allocator_type of every eastl::fixed_* container. They only
+		// serve memory that is backed by the owning container's inline
+		// buffer (or, when overflow is enabled, by their overflow
+		// allocator) and none of their allocate() overloads validate the
+		// requested size, so they can never own a sizeof(Container)
+		// object. They are the only EASTL allocators that publish
+		// kNodeSize/kBufferSize; general purpose allocators do not.
+		//
+		template <typename Allocator, typename = void>
+		struct is_fixed_pool_allocator : false_type {};
+
+		template <typename Allocator>
+		struct is_fixed_pool_allocator<Allocator,
+		                               void_t<decltype(Allocator::kNodeSize), decltype(Allocator::kBufferSize)>>
+		    : true_type {};
+
+
+		///////////////////////////////////////////////////////////////
 		// GetFixedContainerCtorAllocator
 		//
 		// eastl::fixed_* containers are only constructible via their 
@@ -1053,37 +1075,71 @@ namespace eastl
 	template <typename Container>
 	struct ContainerTemporary<Container, true>
 	{
-		typename Container::allocator_type* mAllocator;
-		Container* mContainer;
+		typedef typename Container::allocator_type allocator_type;
 
-		// The heap temporary must honour alignof(Container): allocator.allocate(n) only guarantees
-		// EASTL_ALLOCATOR_MIN_ALIGNMENT (16 on Win64), so an over-aligned container (SIMD or cache-line
-		// aligned element types) used to be placement-new'ed at a misaligned address.
-		static Container* DoAllocateContainer(typename Container::allocator_type& allocator)
-		{
-			void* p;
-			if constexpr (Internal::has_aligned_allocate<typename Container::allocator_type>::value)
-				p = allocate_memory(allocator, sizeof(Container), EASTL_ALIGN_OF(Container), 0);
-			else // an allocator without EASTL's alignment-aware overload: same guarantee as before
-				p = allocator.allocate(sizeof(Container));
-			EASTL_ASSERT_MSG(p != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
-			return ::new(p) Container;
-		}
+		// A fixed-pool allocator cannot own the heap temporary: a sizeof(Container) request is not a
+		// node/bucket request, so the allocation either crashes (fixed_vector_allocator with overflow
+		// disabled reallocation-fails by design), returns NULL once its pool is exhausted - and the
+		// placement new used to run straight through that NULL - or, in a release build, returns a
+		// node that is far smaller than the object being constructed. Containers whose allocator is
+		// such a pool therefore take the temporary from the default allocator, which is the same
+		// fallback eastl::fixed_swap_impl uses; mDefaultAllocator keeps that owner so that the
+		// deallocation always matches the allocation.
+		static constexpr bool kHasFixedPoolAllocator = Internal::is_fixed_pool_allocator<allocator_type>::value;
+
+		allocator_type*    mAllocator;        // the parent container's allocator; NULL when the default allocator owns the block
+		EASTLAllocatorType mDefaultAllocator; // owner of the block when the parent allocator is a fixed pool
+		Container*         mContainer;
 
 		ContainerTemporary(Container& parentContainer)
-		    : mAllocator(&parentContainer.get_allocator())
-		    , mContainer(DoAllocateContainer(*mAllocator))
+		    : mAllocator(kHasFixedPoolAllocator ? nullptr : &parentContainer.get_allocator())
+		    , mDefaultAllocator(*EASTLAllocatorDefault())
+		    , mContainer(DoAllocateContainer())
 		{
 		}
 
 		~ContainerTemporary()
 		{
-			mContainer->~Container();
-			mAllocator->deallocate(mContainer, sizeof(Container));
+			DoFreeContainer();
 		}
 
 		Container& get() { return *mContainer; }
+
+		// The heap temporary must honour alignof(Container): allocator.allocate(n) only guarantees
+		// EASTL_ALLOCATOR_MIN_ALIGNMENT (16 on Win64), so an over-aligned container (SIMD or cache-line
+		// aligned element types) used to be placement-new'ed at a misaligned address.
+		Container* DoAllocateContainer()
+		{
+			void* p;
+
+			if constexpr (kHasFixedPoolAllocator)
+			{
+				p = allocate_memory(mDefaultAllocator, sizeof(Container), EASTL_ALIGN_OF(Container), 0);
+			}
+			else if constexpr (Internal::has_aligned_allocate<allocator_type>::value)
+			{
+				p = allocate_memory(*mAllocator, sizeof(Container), EASTL_ALIGN_OF(Container), 0);
+			}
+			else // an allocator without EASTL's alignment-aware overload: same guarantee as before
+			{
+				p = mAllocator->allocate(sizeof(Container));
+			}
+
+			EASTL_ASSERT_MSG(p != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
+			return ::new(p) Container;
+		}
+
+		void DoFreeContainer()
+		{
+			mContainer->~Container();
+
+			if constexpr (kHasFixedPoolAllocator)
+				EASTLFree(mDefaultAllocator, mContainer, sizeof(Container));
+			else
+				mAllocator->deallocate(mContainer, sizeof(Container));
+		}
 	};
+
 
 
 	template <typename T, typename Container, typename Allocator>

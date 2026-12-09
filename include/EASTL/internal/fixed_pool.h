@@ -33,6 +33,10 @@
 
 EA_DISABLE_ALL_VC_WARNINGS();
 #include <new>
+#include <cstdlib> // std::abort, used by the fatal oversized-bucket path below
+#if EASTL_EXCEPTIONS_ENABLED
+#include <stdexcept> // std::length_error
+#endif
 EA_RESTORE_ALL_VC_WARNINGS();
 
 // 4275 - non dll-interface class used as base for DLL-interface classkey 'identifier'
@@ -49,6 +53,34 @@ namespace eastl
 	#ifndef EASTL_FIXED_POOL_DEFAULT_NAME
 		#define EASTL_FIXED_POOL_DEFAULT_NAME EASTL_DEFAULT_NAME_PREFIX " fixed_pool" // Unless the user overrides something, this is "EASTL fixed_pool".
 	#endif
+
+
+	namespace internal
+	{
+		/// fixed_pool_size_error
+		///
+		/// Reports a request that a fixed-size pool cannot satisfy. This mirrors the fail-closed policy
+		/// of eastl::vector (VectorBase::DoLengthError): std::length_error when exceptions are enabled,
+		/// otherwise the process terminates deterministically.
+		///
+		/// Returning nullptr instead - which is what the failing call sites used to do after an
+		/// EASTL_FAIL_MSG that is compiled out when assertions are disabled - is not an option: the
+		/// hashtable memsets the bucket array it gets back and writes through it without a null check,
+		/// so a release build dereferenced a null bucket array and crashed inside the hashtable, far
+		/// away from the oversized request that caused it.
+		///
+		[[noreturn]] inline void fixed_pool_size_error(const char* pMessage)
+		{
+			EA_UNUSED(pMessage); // EASTL_FAIL_MSG expands to nothing when assertions are disabled
+			#if EASTL_EXCEPTIONS_ENABLED
+				throw std::length_error(pMessage);
+			#else
+				EASTL_FAIL_MSG(pMessage);
+				EASTL_DEBUG_BREAK();
+				std::abort();
+			#endif
+		}
+	}
 
 
 
@@ -1256,14 +1288,16 @@ namespace eastl
 			}
 
 			// Don't allow hashtable buckets to overflow in this case: this allocator has no overflow
-			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all. Handing
-			// out the local buffer anyway (which is what a release build did, since the assert below is
-			// debug-only) made the hashtable memset/write past the end of mBucketBuffer.
+			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all.
+			//
+			// Before this was made fatal, the request returned nullptr after an EASTL_FAIL_MSG that is
+			// compiled out when assertions are disabled, and the hashtable memsets and writes through
+			// that bucket array without a null check - so the actual failure was a null bucket array
+			// dereference inside the hashtable instead of a diagnosable allocation error. Handing out
+			// the local buffer would be worse (a write past the end of mBucketBuffer), and nullptr is
+			// not a valid answer, so the request is rejected deterministically.
 			if(EASTL_UNLIKELY(n > kBucketsSize))
-			{
-				EASTL_FAIL_MSG("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
-				return nullptr;
-			}
+				internal::fixed_pool_size_error("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
 			return mpBucketBuffer;
 		}
 
@@ -1278,14 +1312,16 @@ namespace eastl
 			}
 
 			// Don't allow hashtable buckets to overflow in this case: this allocator has no overflow
-			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all. Handing
-			// out the local buffer anyway (which is what a release build did, since the assert below is
-			// debug-only) made the hashtable memset/write past the end of mBucketBuffer.
+			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all.
+			//
+			// Before this was made fatal, the request returned nullptr after an EASTL_FAIL_MSG that is
+			// compiled out when assertions are disabled, and the hashtable memsets and writes through
+			// that bucket array without a null check - so the actual failure was a null bucket array
+			// dereference inside the hashtable instead of a diagnosable allocation error. Handing out
+			// the local buffer would be worse (a write past the end of mBucketBuffer), and nullptr is
+			// not a valid answer, so the request is rejected deterministically.
 			if(EASTL_UNLIKELY(n > kBucketsSize))
-			{
-				EASTL_FAIL_MSG("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
-				return nullptr;
-			}
+				internal::fixed_pool_size_error("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
 			return mpBucketBuffer;
 		}
 

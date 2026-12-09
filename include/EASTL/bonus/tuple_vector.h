@@ -30,6 +30,14 @@
 #include <EASTL/tuple.h>
 #include <EASTL/utility.h>
 
+#if EASTL_EXCEPTIONS_ENABLED
+	// tuple_vector::at() throws std::out_of_range for an out-of-range index, but this header never
+	// included the declaration: it used to compile only because some other header happened to pull it in.
+	EA_DISABLE_ALL_VC_WARNINGS();
+	#include <stdexcept> // std::out_of_range
+	EA_RESTORE_ALL_VC_WARNINGS();
+#endif
+
 #if defined(EA_PRAGMA_ONCE_SUPPORTED)
 	#pragma once // Some compilers (e.g. VC++) benefit significantly from using this. We've measured 3-4% build speed improvements in apps as a result.
 #endif
@@ -1368,7 +1376,15 @@ protected:
 	void DoGrow(size_type oldNumElements, size_type oldNumCapacity, size_type requiredCapacity)
 	{
 		if (requiredCapacity > oldNumCapacity)
-			DoReallocate(oldNumElements, GetNewCapacity(requiredCapacity));
+		{
+			// Grow geometrically from the *current* capacity and never allocate less than the caller
+			// requires. This used to call GetNewCapacity(requiredCapacity), i.e. it treated the required
+			// capacity as if it were the current one and allocated 2 * requiredCapacity - up to twice the
+			// capacity the growth policy asks for, and it wrapped around for a capacity above half of the
+			// representable range. Every other growth path in this class already uses
+			// max(GetNewCapacity(oldNumCapacity), requiredCapacity).
+			DoReallocate(oldNumElements, eastl::max(GetNewCapacity(oldNumCapacity), requiredCapacity));
+		}
 	}
 
 	// Reallocate to the newCapacity (IFF it's actually larger, though)
@@ -1394,7 +1410,12 @@ protected:
 
 	size_type GetNewCapacity(size_type oldNumCapacity)
 	{
-		return (oldNumCapacity > 0) ? (2 * oldNumCapacity) : 1;
+		// Saturate instead of wrapping: for a capacity above half of the representable range, 2 * capacity
+		// overflows and would produce a capacity smaller than the number of elements to move, which
+		// DoReallocate would then write past the end of. An allocation of that size fails instead.
+		if (oldNumCapacity == 0)
+			return 1;
+		return (oldNumCapacity > (size_type(-1) / 2)) ? size_type(-1) : (2 * oldNumCapacity);
 	}
 };
 
