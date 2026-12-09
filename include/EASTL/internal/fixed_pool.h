@@ -685,7 +685,7 @@ namespace eastl
 
 		/// fixed_node_allocator
 		///
-		/// Note that we are copying x.mpHead to our own fixed_pool. This at first may seem 
+		/// Note that we are copying x.mpNext to our own fixed_pool. This at first may seem
 		/// broken, as fixed pools cannot take over ownership of other fixed pools' memory.
 		/// However, we declare that this copy ctor can only ever be safely called when 
 		/// the user has intentionally pre-seeded the source with the destination pointer.
@@ -830,7 +830,7 @@ namespace eastl
 
 		/// fixed_node_allocator
 		///
-		/// Note that we are copying x.mpHead to our own fixed_pool. This at first may seem 
+		/// Note that we are copying x.mpNext to our own fixed_pool. This at first may seem
 		/// broken, as fixed pools cannot take over ownership of other fixed pools' memory.
 		/// However, we declare that this copy ctor can only ever be safely called when 
 		/// the user has intentionally pre-seeded the source with the destination pointer.
@@ -1255,8 +1255,15 @@ namespace eastl
 				return mPool.allocate();
 			}
 
-			// Don't allow hashtable buckets to overflow in this case.
-			EASTL_ASSERT(n <= kBucketsSize);
+			// Don't allow hashtable buckets to overflow in this case: this allocator has no overflow
+			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all. Handing
+			// out the local buffer anyway (which is what a release build did, since the assert below is
+			// debug-only) made the hashtable memset/write past the end of mBucketBuffer.
+			if(EASTL_UNLIKELY(n > kBucketsSize))
+			{
+				EASTL_FAIL_MSG("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
+				return nullptr;
+			}
 			return mpBucketBuffer;
 		}
 
@@ -1270,8 +1277,15 @@ namespace eastl
 				return mPool.allocate(alignment, offset);
 			}
 
-			// Don't allow hashtable buckets to overflow in this case.
-			EASTL_ASSERT(n <= kBucketsSize);
+			// Don't allow hashtable buckets to overflow in this case: this allocator has no overflow
+			// allocator to fall back on, so an oversized bucket array cannot be satisfied at all. Handing
+			// out the local buffer anyway (which is what a release build did, since the assert below is
+			// debug-only) made the hashtable memset/write past the end of mBucketBuffer.
+			if(EASTL_UNLIKELY(n > kBucketsSize))
+			{
+				EASTL_FAIL_MSG("fixed_hashtable_allocator::allocate -- bucket count exceeds the internal buffer");
+				return nullptr;
+			}
 			return mpBucketBuffer;
 		}
 

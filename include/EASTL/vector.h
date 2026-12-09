@@ -45,6 +45,7 @@
 
 EA_DISABLE_ALL_VC_WARNINGS()
 #include <stddef.h>
+#include <stdlib.h> // std::abort, used by the fatal length-error path below
 
 #include <new>
 
@@ -174,6 +175,25 @@ namespace eastl
 		void DoFree(T* p, size_type n);
 		size_type GetNewCapacity(size_type currentCapacity);
 
+		/// The largest element count a vector can hold: n * sizeof(value_type) and mpBegin + n are
+		/// both representable. This is what vector::max_size() returns.
+		static size_type GetMaxSize() EA_NOEXCEPT;
+
+		/// Reports an unrepresentable size request. Throws std::length_error when exceptions are
+		/// enabled; otherwise it is fatal and deterministic. Reporting only through EASTL_FAIL_MSG is
+		/// not enough: that macro expands to nothing in release builds, and the caller would go on to
+		/// wrap its allocation size and pointer arithmetic.
+		[[noreturn]] static void DoLengthError(const char* pMessage);
+
+		/// Rejects an element count that no vector can represent. Must run before any allocation,
+		/// pointer arithmetic or element construction that is derived from the count.
+		static void DoValidateSize(size_type n);
+
+		/// The capacity to allocate for a growth of nAddSize elements on top of nPrevSize existing
+		/// ones: max(GetNewCapacity(nPrevSize), nPrevSize + nAddSize). A request whose sum is not
+		/// representable is rejected, never clamped (see DoGetNewSize's definition).
+		size_type DoGetNewSize(size_type nPrevSize, size_type nAddSize);
+
 	}; // VectorBase
 
 
@@ -208,6 +228,8 @@ namespace eastl
 		using base_type::DoAllocate;
 		using base_type::DoFree;
 		using base_type::GetNewCapacity;
+		using base_type::DoGetNewSize;
+		using base_type::DoValidateSize;
 		using base_type::internalAllocator;
 		using base_type::internalCapacityPtr;
 		using base_type::mCapacityAllocator;
@@ -456,6 +478,7 @@ namespace eastl
 	inline VectorBase<T, Allocator>::VectorBase(size_type n, const allocator_type& allocator)
 	    : mCapacityAllocator(allocator)
 	{
+		DoValidateSize(n); // before mpBegin + n is formed and before n elements are constructed
 		mpBegin = DoAllocate(n);
 		mpEnd = mpBegin;
 		internalCapacityPtr() = mpBegin + n;
@@ -495,15 +518,11 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline T* VectorBase<T, Allocator>::DoAllocate(size_type n)
 	{
-// #if EASTL_ASSERT_ENABLED
-// 		if (EASTL_UNLIKELY(n >= 0x80000000))
-// 			EASTL_FAIL_MSG("vector::DoAllocat`e -- improbably large request.");
-// #endif
-
 		// If n is zero, then we allocate no memory and just return nullptr.
 		// This is fine, as our default ctor initializes with NULL pointers.
 		if (EASTL_LIKELY(n))
 		{
+			DoValidateSize(n); // before n * sizeof(T) is computed: the byte count must never wrap
 			auto* p = (T*)allocate_memory(internalAllocator(), n * sizeof(T), EASTL_ALIGN_OF(T), 0);
 			EASTL_ASSERT_MSG(p != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
 			return p;
@@ -527,15 +546,62 @@ namespace eastl
 	inline typename VectorBase<T, Allocator>::size_type VectorBase<T, Allocator>::GetNewCapacity(
 	    size_type currentCapacity)
 	{
-		// This needs to return a value of at least currentCapacity and at least 1.
-		// Note: integer arithmetic only; the previous implementation promoted to double
-		// (currentCapacity * 1.5) which is both slower on the allocation hot path and
-		// loses precision above 2^53.
-		const size_type growth = currentCapacity >> 1; // floor(currentCapacity / 2)
-		const size_type newCapacity = currentCapacity + growth + 8;
-		return newCapacity > currentCapacity ? newCapacity : currentCapacity + 1;
+		// Geometric growth (currentCapacity * 1.5 + 8), saturating at GetMaxSize() so that this
+		// arithmetic cannot wrap near max_size either. The result is always > currentCapacity and
+		// never exceeds max_size(), so n * sizeof(T) stays representable for the caller.
+		const size_type nMaxSize = GetMaxSize();
+		if (EASTL_UNLIKELY(currentCapacity >= nMaxSize))
+			return nMaxSize; // cannot grow geometrically any further
+
+		const size_type growth     = currentCapacity >> 1;         // floor(currentCapacity / 2)
+		const size_type nRemaining = nMaxSize - currentCapacity;   // >= 1 here
+		if (EASTL_UNLIKELY((growth > nRemaining) || ((nRemaining - growth) < 8)))
+			return nMaxSize; // currentCapacity + growth + 8 would exceed max_size()
+
+		return currentCapacity + growth + 8;
 	}
 
+	template <typename T, typename Allocator>
+	inline typename VectorBase<T, Allocator>::size_type VectorBase<T, Allocator>::GetMaxSize() EA_NOEXCEPT
+	{
+		return (size_type)(eastl::numeric_limits<difference_type>::max() / (difference_type)sizeof(T));
+	}
+
+	template <typename T, typename Allocator>
+	[[noreturn]] inline void VectorBase<T, Allocator>::DoLengthError(const char* pMessage)
+	{
+		EA_UNUSED(pMessage); // EASTL_FAIL_MSG expands to nothing when assertions are disabled
+		#if EASTL_EXCEPTIONS_ENABLED
+			throw std::length_error(pMessage); // the standard behaviour for an over-long request
+		#else
+			EASTL_FAIL_MSG(pMessage);  // no-op unless assertions are enabled
+			EASTL_DEBUG_BREAK();       // may be overridden by the user to do nothing
+			std::abort();              // ... so never fall through to the caller
+		#endif
+	}
+
+
+	template <typename T, typename Allocator>
+	inline void VectorBase<T, Allocator>::DoValidateSize(size_type n)
+	{
+		if (EASTL_UNLIKELY(n > GetMaxSize()))
+			DoLengthError("vector -- requested size is too large");
+	}
+
+	template <typename T, typename Allocator>
+	inline typename VectorBase<T, Allocator>::size_type VectorBase<T, Allocator>::DoGetNewSize(
+	    size_type nPrevSize, size_type nAddSize)
+	{
+		// Reject, never clamp: the callers of this function go on to construct nAddSize elements
+		// after nPrevSize existing ones, so handing back a smaller capacity would overflow the block.
+		const size_type nMaxSize = GetMaxSize();
+		if (EASTL_UNLIKELY((nAddSize > nMaxSize) || (nPrevSize > (nMaxSize - nAddSize))))
+			DoLengthError("vector -- requested size is too large");
+
+		const size_type nNewSize = nPrevSize + nAddSize; // cannot wrap: validated above
+		const size_type nGrowSize = GetNewCapacity(nPrevSize);
+		return nGrowSize > nNewSize ? nGrowSize : nNewSize;
+	}
 
 	///////////////////////////////////////////////////////////////////////
 	// vector
@@ -839,6 +905,7 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline void vector<T, Allocator>::resize(size_type n, const value_type& value)
 	{
+		DoValidateSize(n); // 'n' is the target size; n - size() could be representable where n is not
 		if (n > (size_type)(mpEnd - mpBegin)) // We expect that more often than not, resizes will be upsizes.
 			DoInsertValuesEnd(n - ((size_type)(mpEnd - mpBegin)), value);
 		else
@@ -852,7 +919,7 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline void vector<T, Allocator>::resize(size_type n)
 	{
-
+		DoValidateSize(n); // 'n' is the target size; n - size() could be representable where n is not
 		if (n > (size_type)(mpEnd - mpBegin)) // We expect that more often than not, resizes will be upsizes.
 			DoInsertValuesEnd(n - ((size_type)(mpEnd - mpBegin)));
 		else
@@ -868,13 +935,19 @@ namespace eastl
 	{
 		// If the user wants to reduce the reserved memory, there is the set_capacity function.
 		if (n > size_type(internalCapacityPtr() - mpBegin)) // If n > capacity ...
+		{
+			DoValidateSize(n); // reject before DoGrow() forms pNewData + n
 			DoGrow(n);
+		}
 	}
 
 
 	template <typename T, typename Allocator>
 	void vector<T, Allocator>::set_capacity(size_type n)
 	{
+		if (n != npos) // npos means "reallocate so that capacity == size"
+			DoValidateSize(n); // before DoRealloc(n, ...) computes n * sizeof(T) and mpBegin + n
+
 		if ((n == npos) || (n <= (size_type)(mpEnd - mpBegin))) // If new capacity <= size...
 		{
 			if (n == 0) // Very often n will be 0, and clear will be faster than resize and use less stack space.
@@ -1104,8 +1177,7 @@ namespace eastl
 		if (n > size_type(internalCapacityPtr() - mpEnd))
 		{
 			const size_type nPrevSize = size_type(mpEnd - mpBegin);
-			const size_type nGrowSize = GetNewCapacity(nPrevSize);
-			const size_type nNewSize = eastl::max(nGrowSize, nPrevSize + n);
+			const size_type nNewSize = DoGetNewSize(nPrevSize, n);
 			pointer const pNewData = DoAllocate(nNewSize);
 
 #if EASTL_EXCEPTIONS_ENABLED
@@ -1138,6 +1210,7 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline void vector<T, Allocator>::resize_uninitialized(size_type n)
 	{
+		DoValidateSize(n); // 'n' is the target size; n - size() could be representable where n is not
 		if (n > (size_type)(mpEnd - mpBegin)) // We expect that more often than not, resizes will be upsizes.
 			push_back_uninitialized(n - ((size_type)(mpEnd - mpBegin)));
 		else
@@ -1728,8 +1801,7 @@ namespace eastl
 			else // else we need to expand our capacity.
 			{
 				const size_type nPrevSize = size_type(mpEnd - mpBegin);
-				const size_type nGrowSize = GetNewCapacity(nPrevSize);
-				const size_type nNewSize = nGrowSize > (nPrevSize + n) ? nGrowSize : (nPrevSize + n);
+				const size_type nNewSize = DoGetNewSize(nPrevSize, n);
 				pointer const pNewData = DoAllocate(nNewSize);
 
 #if EASTL_EXCEPTIONS_ENABLED
@@ -1801,28 +1873,37 @@ namespace eastl
 		}
 		else // else n > capacity
 		{
+			// Note: the inserted values are constructed before the existing elements are moved out
+			// of the old buffer. 'value' may be a reference to an element of this vector (e.g.
+			// v.insert(v.begin() + 1, 3, v[0])), and moving [mpBegin, destPosition) first would
+			// leave 'value' referring to a moved-from object.
 			const size_type nPrevSize = size_type(mpEnd - mpBegin);
-			const size_type nGrowSize = GetNewCapacity(nPrevSize);
-			const size_type nNewSize = nGrowSize > (nPrevSize + n) ? nGrowSize : (nPrevSize + n);
-			pointer const pNewData = DoAllocate(nNewSize);
+			const size_type nPos      = size_type(destPosition - mpBegin);
+			const size_type nNewSize = DoGetNewSize(nPrevSize, n);
+			pointer const pNewData   = DoAllocate(nNewSize);
+			pointer const pNewValues = pNewData + nPos;
 
 #if EASTL_EXCEPTIONS_ENABLED
-			pointer pNewEnd = pNewData;
+			pointer pNewFillEnd = pNewValues;
+			pointer pNewEnd     = pNewData;
 			try
 			{
+				for (; pNewFillEnd != pNewValues + n; ++pNewFillEnd) // one at a time, so that a throw can be cleaned up
+					::new ((void*)pNewFillEnd) value_type(value);
 				pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, destPosition, pNewData);
-				eastl::uninitialized_fill_n_ptr(pNewEnd, n, value);
 				pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(destPosition, mpEnd, pNewEnd + n);
 			}
 			catch (...)
 			{
 				eastl::destruct(pNewData, pNewEnd);
+				eastl::destruct(pNewValues, pNewFillEnd);
 				DoFree(pNewData, nNewSize);
 				throw;
 			}
 #else
+			for (pointer pNewFillEnd = pNewValues, pNewValuesEnd = pNewValues + n; pNewFillEnd != pNewValuesEnd; ++pNewFillEnd)
+				::new ((void*)pNewFillEnd) value_type(value);
 			pointer pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, destPosition, pNewData);
-			eastl::uninitialized_fill_n_ptr(pNewEnd, n, value);
 			pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(destPosition, mpEnd, pNewEnd + n);
 #endif
 
@@ -1880,28 +1961,37 @@ namespace eastl
 	{
 		if (n > size_type(internalCapacityPtr() - mpEnd))
 		{
+			// Note: the n appended elements are constructed before the existing ones are moved out
+			// of the old buffer. 'value' may be a reference to an element of this vector (e.g.
+			// v.resize(v.size() + 1, v[0])), and moving [mpBegin, mpEnd) first would leave 'value'
+			// referring to a moved-from object.
 			const size_type nPrevSize = size_type(mpEnd - mpBegin);
-			const size_type nGrowSize = GetNewCapacity(nPrevSize);
-			const size_type nNewSize = eastl::max(nGrowSize, nPrevSize + n);
-			pointer const pNewData = DoAllocate(nNewSize);
+			const size_type nNewSize = DoGetNewSize(nPrevSize, n);
+			pointer const pNewData   = DoAllocate(nNewSize);
+			pointer const pNewValues = pNewData + nPrevSize;
 
 #if EASTL_EXCEPTIONS_ENABLED
-			pointer pNewEnd = pNewData; // Assign pNewEnd a value here in case the copy throws.
+			pointer pNewFillEnd = pNewValues;
+			pointer pNewEnd     = pNewData;
 			try
 			{
+				for (; pNewFillEnd != pNewValues + n; ++pNewFillEnd) // one at a time, so that a throw can be cleaned up
+					::new ((void*)pNewFillEnd) value_type(value);
 				pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
 			}
 			catch (...)
 			{
 				eastl::destruct(pNewData, pNewEnd);
+				eastl::destruct(pNewValues, pNewFillEnd);
 				DoFree(pNewData, nNewSize);
 				throw;
 			}
 #else
+			for (pointer pNewFillEnd = pNewValues, pNewValuesEnd = pNewValues + n; pNewFillEnd != pNewValuesEnd; ++pNewFillEnd)
+				::new ((void*)pNewFillEnd) value_type(value);
 			pointer pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
 #endif
 
-			eastl::uninitialized_fill_n_ptr(pNewEnd, n, value);
 			pNewEnd += n;
 
 			eastl::destruct(mpBegin, mpEnd);
@@ -1924,8 +2014,7 @@ namespace eastl
 		if (n > size_type(internalCapacityPtr() - mpEnd))
 		{
 			const size_type nPrevSize = size_type(mpEnd - mpBegin);
-			const size_type nGrowSize = GetNewCapacity(nPrevSize);
-			const size_type nNewSize = eastl::max(nGrowSize, nPrevSize + n);
+			const size_type nNewSize = DoGetNewSize(nPrevSize, n);
 			pointer const pNewData = DoAllocate(nNewSize);
 
 #if EASTL_EXCEPTIONS_ENABLED
@@ -2009,7 +2098,7 @@ namespace eastl
 		{
 			const size_type nPosSize = size_type(destPosition - mpBegin); // Index of the insertion position.
 			const size_type nPrevSize = size_type(mpEnd - mpBegin);
-			const size_type nNewSize = GetNewCapacity(nPrevSize);
+			const size_type nNewSize = DoGetNewSize(nPrevSize, 1); // rejects nPrevSize + 1 > max_size()
 			pointer const pNewData = DoAllocate(nNewSize);
 
 #if EASTL_EXCEPTIONS_ENABLED
@@ -2062,7 +2151,7 @@ namespace eastl
 	void vector<T, Allocator>::DoInsertValueEnd(Args&&... args)
 	{
 		const size_type nPrevSize = size_type(mpEnd - mpBegin);
-		const size_type nNewSize = GetNewCapacity(nPrevSize);
+		const size_type nNewSize = DoGetNewSize(nPrevSize, 1); // rejects nPrevSize + 1 > max_size()
 		pointer const pNewData = DoAllocate(nNewSize);
 
 		// Note: the new element is constructed *before* the existing elements are moved out of the
@@ -2086,6 +2175,9 @@ namespace eastl
 			DoFree(pNewData, nNewSize);
 			throw;
 		}
+		// The loop above only advances past the *moved* elements; the appended element that was
+		// constructed at pNewValue (== pNewData + nPrevSize) is part of the new range as well.
+		pNewEnd = pNewValue + 1;
 #else
 		::new ((void*)pNewValue) value_type(eastl::forward<Args>(args)...);
 		eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);

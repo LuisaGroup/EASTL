@@ -10,6 +10,7 @@
 #endif
 
 #include <EASTL/internal/config.h>
+#include <EASTL/type_traits.h> // eastl::remove_const
 
 namespace eastl
 {
@@ -51,7 +52,10 @@ namespace eastl
 	{
 	public:
         typedef segmented_vector_iterator<T, Count, Allocator>	this_type;
-		typedef segment<T, Count, Allocator>					segment_type;
+		// Never const-qualified, even for the const iterator: the iterator does not write through it
+		// (mCurrent/mEnd carry the const qualification), and keeping one segment instantiation for
+		// both iterator flavours is what makes begin() const cast-free.
+		typedef segment<typename eastl::remove_const<T>::type, Count, Allocator>	segment_type;
 
         T*						operator->() const;
         T&						operator*() const;
@@ -319,16 +323,14 @@ namespace eastl
 	inline typename segmented_vector<T, Count, Allocator>::const_iterator
 	segmented_vector<T, Count, Allocator>::begin() const
 	{
-		iterator i;
+		// No cast is needed: segmented_vector_iterator keeps its segment pointer as
+		// segment<remove_const_t<T>, ...>*, also for the const instantiation (only mCurrent/mEnd are
+		// const-qualified), so the mutable and the const iterator share one segment type.
+		const_iterator i;
+		i.mCurrent = mFirstSegment ? mFirstSegment->begin() : nullptr;
+		i.mEnd     = mFirstSegment ? mFirstSegment->end() : nullptr;
 		i.mSegment = mFirstSegment;
-		if (mFirstSegment)
-		{
-			i.mCurrent = mFirstSegment->begin();
-			i.mEnd = mFirstSegment->end();
-		}
-		else
-			i.mCurrent = 0;
-		return (const_iterator&)i;
+		return i;
 	}
 
 	template <typename T, size_t Count, typename Allocator>
@@ -481,7 +483,11 @@ namespace eastl
 	{
 		EA_UNUSED(segment);
 
-		*it = back();
+		// Never assign the last element to itself: an operator= that does not handle self-assignment
+		// (a "steal" implementation would read the value it just released) is applied here and the
+		// object is destroyed right below anyway.
+		if(it != &back())
+			*it = back();
 		pop_back();
 	}
 
@@ -489,18 +495,28 @@ namespace eastl
 	inline typename segmented_vector<T, Count, Allocator>::iterator
 	segmented_vector<T, Count, Allocator>::erase_unsorted(const iterator& i)
 	{
+		if(EASTL_UNLIKELY(mLastSegment == nullptr)) // empty container: the segment dereference below would be a null deref
+		{
+			EASTL_FAIL_MSG("segmented_vector::erase_unsorted -- empty container");
+			return end();
+		}
+
 		iterator ret(i);
 
 		// If we erase the last element then the erased slot stops being part of the vector and
 		// the returned iterator has to become end(), no matter how big its segment was.
 		const bool bIsLastElement = (i.mSegment == mLastSegment) && (i.mCurrent == (mLastSegment->end() - 1));
 
-		*i = back();
+		if(!bIsLastElement) // see the private overload: no self-assignment on the last element
+			*i = back();
 		pop_back();
 
 		if(bIsLastElement)
-			ret.mCurrent = 0; // The end iterator of this container is the one with a null mCurrent.
-
+		{	// same representation as segmented_vector::end(), so no member of the result dangles
+			ret.mCurrent = 0;
+			ret.mEnd     = 0;
+			ret.mSegment = 0;
+		}
 		return ret;
 	}
 

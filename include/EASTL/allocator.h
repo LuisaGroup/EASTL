@@ -58,6 +58,14 @@ namespace eastl
 		allocator& operator=(const allocator& x);
 		void* allocate(size_t n, int flags = 0);
 		void* allocate(size_t n, size_t alignment, size_t offset, int flags = 0);
+		/// reallocate
+		///
+		/// Reallocates a block that was obtained from allocate(). Note that there is no alignment
+		/// parameter: the returned block is guaranteed to satisfy EASTL_ALLOCATOR_MIN_ALIGNMENT only.
+		/// A block requested through allocate(n, alignment, offset, flags) with a larger alignment must
+		/// therefore not be passed to reallocate() -- allocate a new block with that alignment and
+		/// copy/move the payload instead. (deallocate() is unaffected: it releases the block with
+		/// whatever alignment it was allocated with.)
 		void* reallocate(void* originPtr, size_t n);
 		void  deallocate(void* p, size_t n);
 

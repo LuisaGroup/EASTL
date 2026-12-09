@@ -90,6 +90,28 @@ namespace eastl
 	const uint32_t kPrimeCount = (sizeof(gPrimeNumberArray) / sizeof(gPrimeNumberArray[0]) - 1);
 
 
+	/// CalculateNextResize
+	///
+	/// The element count at which the next rehash becomes necessary for a given bucket count, i.e.
+	/// ceil(nBucketCount * fMaxLoadFactor). The calculation used to be done in float, which loses
+	/// integer precision above 2^24 and therefore shifted the resize threshold of large tables by
+	/// hundreds of elements; it saturates instead of wrapping around at 2^32.
+	///
+	static uint32_t CalculateNextResize(uint64_t nBucketCount, float fMaxLoadFactor)
+	{
+		const double fNextResize = (double)nBucketCount * (double)fMaxLoadFactor;
+
+		if(fNextResize >= 4294967296.0) // 2^32, not representable in the uint32_t member
+			return (uint32_t)-1;
+
+		const uint32_t nNextResize = (uint32_t)fNextResize; // truncates towards zero, >= 0 here
+		if(nNextResize == (uint32_t)-1)
+			return nNextResize;
+
+		return ((double)nNextResize < fNextResize) ? (nNextResize + 1u) : nNextResize; // ceil
+	}
+
+
 	/// GetPrevBucketCountOnly
 	/// Return a bucket count no greater than nBucketCountHint.
 	///
@@ -111,7 +133,7 @@ namespace eastl
 		const uint32_t* const p = eastl::upper_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint);
 		const uint32_t nPrime  = (p == gPrimeNumberArray) ? *p : *(p - 1);
 
-		mnNextResize = (uint32_t)ceilf(nPrime * mfMaxLoadFactor);
+		mnNextResize = CalculateNextResize(nPrime, mfMaxLoadFactor);
 		return nPrime;
 	}
 
@@ -124,7 +146,7 @@ namespace eastl
 	{
 		const uint32_t nPrime = *eastl::lower_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint);
 
-		mnNextResize = (uint32_t)ceilf(nPrime * mfMaxLoadFactor);
+		mnNextResize = CalculateNextResize(nPrime, mfMaxLoadFactor);
 		return nPrime;
 	}
 
@@ -135,10 +157,15 @@ namespace eastl
 	///
 	uint32_t prime_rehash_policy::GetBucketCount(uint32_t nElementCount) const
 	{
-		const uint32_t nMinBucketCount = (uint32_t)(nElementCount / mfMaxLoadFactor);
-		const uint32_t nPrime          = *eastl::lower_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nMinBucketCount);
+		// Note: double precision here (rather than float) so that the quotient cannot be rounded up
+		// into the next prime for large element counts, and a clamp so that an extreme load factor
+		// cannot wrap the bucket count around.
+		const double fMinBucketCount = (double)nElementCount / (double)mfMaxLoadFactor;
+		const uint32_t nMinBucketCount =
+		    (uint32_t)((fMinBucketCount > 4294967295.0) ? 4294967295.0 : fMinBucketCount);
+		const uint32_t nPrime = *eastl::lower_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nMinBucketCount);
 
-		mnNextResize = (uint32_t)ceilf(nPrime * mfMaxLoadFactor);
+		mnNextResize = CalculateNextResize(nPrime, mfMaxLoadFactor);
 		return nPrime;
 	}
 
@@ -152,29 +179,41 @@ namespace eastl
 	eastl::pair<bool, uint32_t>
 	prime_rehash_policy::GetRehashRequired(uint32_t nBucketCount, uint32_t nElementCount, uint32_t nElementAdd) const
 	{
-		if((nElementCount + nElementAdd) > mnNextResize) // It is significant that we specify > next resize and not >= next resize.
+		// Saturating 64-bit sum: (nElementCount + nElementAdd) used to wrap in 32 bits, which made a
+		// rehash that was actually required look unnecessary.
+		const uint64_t nElementCountTotal = (uint64_t)nElementCount + (uint64_t)nElementAdd;
+
+		if(nElementCountTotal > (uint64_t)mnNextResize) // It is significant that we specify > next resize and not >= next resize.
 		{
 			if(nBucketCount == 1) // We force rehashing to occur if the bucket count is < 2.
 				nBucketCount = 0;
 
-			float fMinBucketCount = (nElementCount + nElementAdd) / mfMaxLoadFactor;
+			double fMinBucketCount = (double)nElementCountTotal / (double)mfMaxLoadFactor;
 
-			if(fMinBucketCount > (float)nBucketCount)
+			if(fMinBucketCount > (double)nBucketCount)
 			{
-				fMinBucketCount       = eastl::max_alt(fMinBucketCount, mfGrowthFactor * nBucketCount);
-				const uint32_t nPrime = *eastl::lower_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, (uint32_t)fMinBucketCount);
-				mnNextResize          = (uint32_t)ceilf(nPrime * mfMaxLoadFactor);
+				fMinBucketCount = eastl::max_alt(fMinBucketCount, (double)mfGrowthFactor * (double)nBucketCount);
+				const uint32_t nMinBucketCount =
+				    (uint32_t)((fMinBucketCount > 4294967295.0) ? 4294967295.0 : fMinBucketCount);
+				const uint32_t nPrime = *eastl::lower_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nMinBucketCount);
+				mnNextResize = CalculateNextResize(nPrime, mfMaxLoadFactor);
 
 				return eastl::pair<bool, uint32_t>(true, nPrime);
 			}
 			else
 			{
-				mnNextResize = (uint32_t)ceilf(nBucketCount * mfMaxLoadFactor);
+				mnNextResize = CalculateNextResize(nBucketCount, mfMaxLoadFactor);
 				return eastl::pair<bool, uint32_t>(false, (uint32_t)0);
 			}
 		}
 
 		return eastl::pair<bool, uint32_t>(false, (uint32_t)0);
+	}
+
+
+	void prime_rehash_policy::SetNextResize(uint32_t nBucketCount) const
+	{
+		mnNextResize = CalculateNextResize(nBucketCount, mfMaxLoadFactor);
 	}
 
 

@@ -455,8 +455,16 @@ namespace eastl
 		/// and nElementAdd is number of elements to be inserted. Do we need 
 		/// to increase bucket count? If so, return pair(true, n), where 
 		/// n is the new bucket count. If not, return pair(false, 0).
+		/// nBucketCount is current bucket count, nElementCount is current element count,
+		/// and nElementAdd is number of elements to be inserted. Do we need
+		/// to increase bucket count? If so, return pair(true, n), where
+		/// n is the new bucket count. If not, return pair(false, 0).
 		eastl::pair<bool, uint32_t>
 		GetRehashRequired(uint32_t nBucketCount, uint32_t nElementCount, uint32_t nElementAdd) const;
+
+		/// Updates mnNextResize for a bucket count that was chosen without going through
+		/// GetBucketCount()/GetNextBucketCount(), i.e. an explicit rehash(nBucketCount).
+		void SetNextResize(uint32_t nBucketCount) const;
 	};
 
 
@@ -1270,7 +1278,8 @@ namespace eastl
 		eastl::pair<iterator, bool> DoInsertKey(true_type, const key_type& key)  { return DoInsertKey(true_type(),  key, get_hash_code(key)); }
 		iterator                    DoInsertKey(false_type, const key_type& key) { return DoInsertKey(false_type(), key, get_hash_code(key)); }
 
-		void       DoRehash(size_type nBucketCount);
+		void DoRehash(size_type nBucketCount);
+		void DoSyncNextResize(size_type nBucketCount);
 		node_type* DoFindNode(node_type* pNode, const key_type& k, hash_code_t c) const;
 		NodeFindKeyData DoFindKeyData(const key_type& k) const;
 
@@ -1481,7 +1490,22 @@ namespace eastl
 			mAllocator(allocator)
 	{
 		reset_lose_memory(); // We do this here the same as we do it in the default ctor because it puts the container in a proper initial empty state. This code would be cleaner if we could rely on being able to use C++11 delegating constructors and just call the default ctor here.
-		swap(x); // swap will directly or indirectly handle the possibility that mAllocator != x.mAllocator.
+
+		// swap() also swaps the allocators, so on its own it would silently discard the allocator the
+		// caller asked for (and the nodes would stay owned by x's allocator). Steal x's buckets and
+		// nodes only when the two allocators are interchangeable; otherwise move the elements into
+		// nodes of our own and let x release its own nodes with its own allocator.
+		bool bEquivalentAllocators = false;
+		if constexpr(eastl::has_equality_v<allocator_type>)
+			bEquivalentAllocators = (mAllocator == x.mAllocator);
+		if(bEquivalentAllocators)
+			swap(x);
+		else
+		{
+			for(iterator it = x.begin(); it != x.end(); ++it)
+				insert(eastl::move(*it));
+			x.clear();
+		}
 	}
 
 
@@ -1748,8 +1772,15 @@ namespace eastl
 	inline typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::iterator
 	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::find_as(const U& other, UHash uhash, BinaryPredicate predicate)
 	{
+		static_assert(eastl::is_same<H, default_ranged_hash>::value,
+		              "find_as requires default_ranged_hash: a custom ranged hash needs the key itself, which find_as deliberately does not materialize.");
 		const hash_code_t c = (hash_code_t)uhash(other);
-		const size_type   n = (size_type)(c % mnBucketCount); // This assumes we are using the mod range policy.
+		// Compute the bucket through the range-hashing policy rather than assuming mod_range_hashing
+		// (which is what 'c % mnBucketCount' did): with a custom H2 the old expression looked in a
+		// different bucket than find() and could silently miss an existing element. The hash code is
+		// truncated exactly like get_hash_code() does, so find_as() and find() agree for cached and
+		// non-cached hash-code configurations.
+		const size_type n = (size_type)bucket_index(c, (uint32_t)mnBucketCount);
 
 		node_type* const pNode = DoFindNodeT(mpBucketArray[n], other, predicate);
 		return pNode ? iterator(pNode, mpBucketArray + n) : iterator(mpBucketArray + mnBucketCount); // iterator(mpBucketArray + mnBucketCount) == end()
@@ -1763,8 +1794,15 @@ namespace eastl
 	inline typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::const_iterator
 	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::find_as(const U& other, UHash uhash, BinaryPredicate predicate) const
 	{
+		static_assert(eastl::is_same<H, default_ranged_hash>::value,
+		              "find_as requires default_ranged_hash: a custom ranged hash needs the key itself, which find_as deliberately does not materialize.");
 		const hash_code_t c = (hash_code_t)uhash(other);
-		const size_type   n = (size_type)(c % mnBucketCount); // This assumes we are using the mod range policy.
+		// Compute the bucket through the range-hashing policy rather than assuming mod_range_hashing
+		// (which is what 'c % mnBucketCount' did): with a custom H2 the old expression looked in a
+		// different bucket than find() and could silently miss an existing element. The hash code is
+		// truncated exactly like get_hash_code() does, so find_as() and find() agree for cached and
+		// non-cached hash-code configurations.
+		const size_type n = (size_type)bucket_index(c, (uint32_t)mnBucketCount);
 
 		node_type* const pNode = DoFindNodeT(mpBucketArray[n], other, predicate);
 		return pNode ? const_iterator(pNode, mpBucketArray + n) : const_iterator(mpBucketArray + mnBucketCount); // iterator(mpBucketArray + mnBucketCount) == end()
@@ -2005,6 +2043,7 @@ namespace eastl
 	eastl::pair<typename hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::iterator, bool>
 	hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoInsertUniqueNode(const key_type& k, hash_code_t c, size_type n, node_type* pNodeNew)
 	{
+		EA_UNUSED(k); // the key is re-extracted from pNodeNew below, so the caller's reference is not needed
 		const eastl::pair<bool, uint32_t> bRehash = mRehashPolicy.GetRehashRequired((uint32_t)mnBucketCount, (uint32_t)mnElementCount, (uint32_t)1);
 
 		set_code(pNodeNew, c); // This is a no-op for most hashtables.
@@ -2841,7 +2880,13 @@ namespace eastl
 			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
 	inline void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::reserve(size_type nElementCount)
 	{
-		rehash(mRehashPolicy.GetBucketCount(uint32_t(nElementCount)));
+		// reserve() must never reduce the bucket count (shrinking is what rehash() is for): it used
+		// to rehash unconditionally, so reserve(0) collapsed a large table down to 2 buckets.
+		const size_type nBucketCount = (size_type)mRehashPolicy.GetBucketCount(uint32_t(nElementCount));
+		if(nBucketCount > mnBucketCount)
+			DoRehash(nBucketCount);
+		else
+			DoSyncNextResize(mnBucketCount); // undo GetBucketCount()'s side effect on mnNextResize
 	}
 
 
@@ -2852,15 +2897,40 @@ namespace eastl
 	{
 		// Note that we unilaterally use the passed in bucket count; we do not attempt migrate it
 		// up to the next prime number. We leave it at the user's discretion to do such a thing.
+		//
+		// A bucket count below 2 is not representable: 0 makes bucket_index() divide by zero and 1 is
+		// reserved for the shared &gpEmptyBucketArray representation of an empty table, so 0 and 1
+		// are read as "shrink to the smallest bucket count that fits the current element count"
+		// (which is also what the standard containers do for rehash(0)).
+		if(nBucketCount < 2)
+			nBucketCount = (size_type)mRehashPolicy.GetBucketCount((uint32_t)mnElementCount);
 		DoRehash(nBucketCount);
 	}
 
 
+	template <typename K, typename V, typename A, typename EK, typename Eq,
+			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
+	inline void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoSyncNextResize(size_type nBucketCount)
+	{
+		// rehash()/reserve()/rehash_policy() change mnBucketCount without going through
+		// prime_rehash_policy::GetRehashRequired(), so the "next resize" threshold that
+		// GetRehashRequired() compares against has to be recomputed here: a stale threshold made the
+		// next insert look like it did not need a rehash (a shrunk table then stayed overloaded).
+		// Only the default policy is touched; a user-supplied rehash policy keeps its own accounting.
+		if constexpr(eastl::is_same<RP, prime_rehash_policy>::value)
+			mRehashPolicy.SetNextResize((uint32_t)nBucketCount);
+	}
 
 	template <typename K, typename V, typename A, typename EK, typename Eq,
 			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
 	void hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>::DoRehash(size_type nNewBucketCount)
 	{
+		if(EASTL_UNLIKELY(nNewBucketCount < 2)) // 0 would divide by zero in bucket_index(); 1 is the shared empty table.
+		{
+			EASTL_FAIL_MSG("hashtable::DoRehash -- invalid bucket count");
+			nNewBucketCount = 2;
+		}
+
 		node_type** const pBucketArray = DoAllocateBuckets(nNewBucketCount); // nNewBucketCount should always be >= 2.
 
 		#if EASTL_EXCEPTIONS_ENABLED
@@ -2884,6 +2954,7 @@ namespace eastl
 				DoFreeBuckets(mpBucketArray, mnBucketCount);
 				mnBucketCount = nNewBucketCount;
 				mpBucketArray = pBucketArray;
+				DoSyncNextResize(nNewBucketCount); // rehash()/reserve() do not go through GetRehashRequired()
 		#if EASTL_EXCEPTIONS_ENABLED
 			}
 			catch(...)

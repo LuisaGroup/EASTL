@@ -994,6 +994,22 @@ namespace eastl
 
 
 		///////////////////////////////////////////////////////////////
+		// has_aligned_allocate
+		//
+		// Detects whether an allocator provides EASTL's alignment-aware
+		// allocate(n, alignment, offset, flags) overload, which
+		// ContainerTemporary needs in order to honour EASTL_ALIGN_OF(Container).
+		//
+		template <typename Allocator, typename = void>
+		struct has_aligned_allocate : false_type {};
+
+		template <typename Allocator>
+		struct has_aligned_allocate<Allocator,
+		                            void_t<decltype(declval<Allocator&>().allocate(size_t(0), size_t(0), size_t(0), 0))>>
+		    : true_type {};
+
+
+		///////////////////////////////////////////////////////////////
 		// GetFixedContainerCtorAllocator
 		//
 		// eastl::fixed_* containers are only constructible via their 
@@ -1040,9 +1056,23 @@ namespace eastl
 		typename Container::allocator_type* mAllocator;
 		Container* mContainer;
 
+		// The heap temporary must honour alignof(Container): allocator.allocate(n) only guarantees
+		// EASTL_ALLOCATOR_MIN_ALIGNMENT (16 on Win64), so an over-aligned container (SIMD or cache-line
+		// aligned element types) used to be placement-new'ed at a misaligned address.
+		static Container* DoAllocateContainer(typename Container::allocator_type& allocator)
+		{
+			void* p;
+			if constexpr (Internal::has_aligned_allocate<typename Container::allocator_type>::value)
+				p = allocate_memory(allocator, sizeof(Container), EASTL_ALIGN_OF(Container), 0);
+			else // an allocator without EASTL's alignment-aware overload: same guarantee as before
+				p = allocator.allocate(sizeof(Container));
+			EASTL_ASSERT_MSG(p != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
+			return ::new(p) Container;
+		}
+
 		ContainerTemporary(Container& parentContainer)
 		    : mAllocator(&parentContainer.get_allocator())
-		    , mContainer(new (mAllocator->allocate(sizeof(Container))) Container)
+		    , mContainer(DoAllocateContainer(*mAllocator))
 		{
 		}
 

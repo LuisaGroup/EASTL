@@ -982,7 +982,10 @@ namespace eastl
 	{
 		const size_type s = size();
 		if(n < s)
+		{
 			resize(n);
+			return; // shrinking never grows: falling through computed n - s on unsigned values
+		}
 
 		// Fill up to the end of a word
 		size_type newbits = n - s;
