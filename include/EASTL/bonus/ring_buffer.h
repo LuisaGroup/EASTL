@@ -98,6 +98,7 @@ namespace eastl
 
 	protected:
 		void increment(difference_type n, EASTL_ITC_NS::input_iterator_tag);
+		void increment(difference_type n, EASTL_ITC_NS::bidirectional_iterator_tag);
 		void increment(difference_type n, EASTL_ITC_NS::random_access_iterator_tag);
 
 	}; // struct ring_buffer_iterator
@@ -477,6 +478,25 @@ namespace eastl
 
 
 	template <typename T, typename Pointer, typename Reference, typename Container>
+	void ring_buffer_iterator<T, Pointer, Reference, Container>::increment(difference_type n, EASTL_ITC_NS::bidirectional_iterator_tag)
+	{
+		// Bidirectional iterators can be incremented in either direction, so n may be
+		// negative here (unlike the input iterator version above).
+		while(n > 0)
+		{
+			operator++();
+			--n;
+		}
+
+		while(n < 0)
+		{
+			operator--();
+			++n;
+		}
+	}
+
+
+	template <typename T, typename Pointer, typename Reference, typename Container>
 	void ring_buffer_iterator<T, Pointer, Reference, Container>::increment(difference_type n, EASTL_ITC_NS::random_access_iterator_tag)
 	{
 		// We make the assumption here that the user is incrementing from a valid
@@ -523,17 +543,33 @@ namespace eastl
 	{
 		typedef typename ring_buffer_iterator<T, PointerA, ReferenceA, Container>::difference_type difference_type;
 
-		// To do: If container_iterator is a random access iterator, then do a simple calculation.
+		// If container_iterator is a random access iterator, then do a simple calculation.
 		// Otherwise, we have little choice but to iterate from a to b and count as we go.
 		// See the ring_buffer::size function for an implementation of this.
+		typedef typename eastl::iterator_traits<
+		    typename ring_buffer_iterator<T, PointerA, ReferenceA, Container>::container_iterator>::iterator_category IC;
 
-		// Iteration implementation:
-		difference_type d = 0;
+		if constexpr (eastl::is_same<IC, EASTL_ITC_NS::random_access_iterator_tag>::value)
+		{
+			// Number of forward increments needed to get from b to a, wrapping at the end of the
+			// underlying container (this is exactly what the loop below computes, in O(1)).
+			difference_type d = a.mContainerIterator - b.mContainerIterator;
 
-		for(ring_buffer_iterator<T, PointerA, ReferenceA, Container> temp(b); temp != a; ++temp)
-			++d;
+			if(d < 0)
+				d += (difference_type)a.mpContainer->size();
 
-		return d;
+			return d;
+		}
+		else
+		{
+			// Iteration implementation:
+			difference_type d = 0;
+
+			for(ring_buffer_iterator<T, PointerA, ReferenceA, Container> temp(b); temp != a; ++temp)
+				++d;
+
+			return d;
+		}
 	}
 
 
@@ -1321,6 +1357,17 @@ namespace eastl
 		// half of the container and instead of moving things after the position back, 
 		// we could move things before the position forward. 
 
+		// Inserting at the end is a push_back: there is nothing to shift, and the range
+		// passed to copy_backward below would be inverted when the buffer is full.
+		if(position == cend())
+		{
+			push_back(value);
+
+			iterator itInserted(end());
+			--itInserted;
+			return itInserted;
+		}
+
 		iterator afterEnd(end());
 		iterator beforeEnd(afterEnd);
 
@@ -1420,7 +1467,7 @@ namespace eastl
 		// return first;
 
 		// Version which erases in order from last to first, but is slightly more efficient:
-		return reverse_iterator(erase((++last).base(), (++first).base()));
+		return reverse_iterator(erase(last.base(), first.base()));
 	}
 
 

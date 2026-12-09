@@ -144,7 +144,7 @@ namespace eastl
 				make_space();
 
 				m_list.push_front(k);
-				m_map[k] = data_container_type(v, m_list.begin());
+				m_map.emplace(k, data_container_type(v, m_list.begin()));
 
 				return true;
 			}
@@ -161,10 +161,21 @@ namespace eastl
 		template <typename... Args>
 		void emplace(const key_type& k, Args&&... args)
 		{
-			make_space();
+			auto iter = m_map.find(k);
 
-			m_list.push_front(k);
-			m_map.emplace(k, data_container_type(eastl::forward<Args>(args)..., m_list.begin()));
+			if (iter == m_map.end())
+			{
+				make_space();
+
+				m_list.push_front(k);
+				m_map.emplace(k, data_container_type(eastl::forward<Args>(args)..., m_list.begin()));
+			}
+			else
+			{
+				// The key is already present; replace its value in place instead of evicting an
+				// unrelated entry and leaving a duplicate key behind in the list.
+				assign(iter, value_type(eastl::forward<Args>(args)...));
+			}
 		}
 
 		/// insert_or_assign
@@ -175,7 +186,7 @@ namespace eastl
 		{
 			auto iter = m_map.find(k);
 
-			if (m_map.find(k) != m_map.end())
+			if (iter != m_map.end())
 			{
 				assign(iter, v);
 			}
@@ -221,7 +232,7 @@ namespace eastl
 			// The entry exists in the cache
 			if (iter != m_map.end())
 			{
-				touch(k);
+				touch(iter);
 				return iter->second.first;
 			}
 			else // The entry doesn't exist in the cache, so create one
@@ -293,10 +304,9 @@ namespace eastl
 		/// Touches key at iterator iter, moving it to most recently used position
 		void touch(iterator& iter)
 		{
-			auto listRef = iter->second.second;
-
-			m_list.erase(listRef);
-			m_list.push_front(iter->first);
+			// Move the existing list node to the front of the list. splice is O(1) and neither
+			// allocates a node nor copies the key, unlike erase() + push_front().
+			m_list.splice(m_list.begin(), m_list, iter->second.second);
 			iter->second.second = m_list.begin();
 		}
 
@@ -330,16 +340,15 @@ namespace eastl
 		}
 
 		// standard container functions
+		// Note: m_map is an unordered_map, which has no reverse iterators, so there are no
+		// rbegin()/rend()/crbegin()/crend() accessors (the ones that used to be declared
+		// here called a non-existent unordered_map::rbegin(), i.e. they never compiled).
 		iterator begin()               EA_NOEXCEPT { return m_map.begin(); }
 		iterator end()                 EA_NOEXCEPT { return m_map.end(); }
-		iterator rbegin()              EA_NOEXCEPT { return m_map.rbegin(); }
-		iterator rend()                EA_NOEXCEPT { return m_map.rend(); }
 		const_iterator begin() const   EA_NOEXCEPT { return m_map.begin(); }
 		const_iterator cbegin() const  EA_NOEXCEPT { return m_map.cbegin(); }
-		const_iterator crbegin() const EA_NOEXCEPT { return m_map.crbegin(); }
 		const_iterator end() const     EA_NOEXCEPT { return m_map.end(); }
 		const_iterator cend() const    EA_NOEXCEPT { return m_map.cend(); }
-		const_iterator crend() const   EA_NOEXCEPT { return m_map.crend(); }
 
 		bool empty() const             EA_NOEXCEPT { return m_map.empty(); }
 		size_type size() const         EA_NOEXCEPT { return m_map.size(); }
@@ -404,7 +413,9 @@ namespace eastl
 
 		void make_space()
 		{
-			if (size() == m_capacity)
+			// erase_oldest() requires a non-empty list; a zero-capacity cache has nothing
+			// to evict (and erasing from an empty list is undefined behaviour).
+			if ((size() >= m_capacity) && !m_list.empty())
 			{
 				erase_oldest();
 			}

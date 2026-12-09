@@ -1409,8 +1409,8 @@ namespace eastl
 		// return first;
 
 		// Version which erases in order from last to first, but is slightly more efficient:
-		const_iterator itLastBase((++last).base());
-		const_iterator itFirstBase((++first).base());
+		const_iterator itLastBase(last.base());
+		const_iterator itFirstBase(first.base());
 
 		return reverse_iterator(erase(itLastBase, itFirstBase));
 	}

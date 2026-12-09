@@ -356,7 +356,7 @@ namespace eastl
 		// return first;
 
 		// Version which erases in order from last to first, but is slightly more efficient:
-		return reverse_iterator(erase((++last).base(), (++first).base()));
+		return reverse_iterator(erase(last.base(), first.base()));
 	}
 
 
@@ -547,7 +547,7 @@ namespace eastl
 		// return first;
 
 		// Version which erases in order from last to first, but is slightly more efficient:
-		return reverse_iterator(erase((++last).base(), (++first).base()));
+		return reverse_iterator(erase(last.base(), first.base()));
 	}
 
 

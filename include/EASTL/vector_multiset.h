@@ -546,7 +546,7 @@ namespace eastl
 	inline typename vector_multiset<K, C, A, RAC>::reverse_iterator
 	vector_multiset<K, C, A, RAC>::erase(const_reverse_iterator first, const_reverse_iterator last)
 	{
-		return reverse_iterator(base_type::erase((++last).base(), (++first).base()));
+		return reverse_iterator(base_type::erase(last.base(), first.base()));
 	}
 
 

@@ -1065,13 +1065,23 @@ EA_RESTORE_GCC_WARNING()
 	{
 		if(last_find > 0)
 		{
+			// Clamp: a last_find beyond NW * kBitsPerWord would otherwise index outside of mWord.
+			if(last_find > (size_type)(NW * kBitsPerWord))
+				last_find = (size_type)(NW * kBitsPerWord);
+
 			// Set initial state based on last find.
 			size_type word_index = static_cast<size_type>(last_find >> kBitsPerWordShift);
 			size_type bit_index  = static_cast<size_type>(last_find  & kBitsPerWordMask);
 
 			// Mask off subsequent bits of the word so our search becomes a "find last".
-			word_type mask      = (~static_cast<word_type>(0) >> (kBitsPerWord - 1 - bit_index)) >> 1; // We do two shifts here because many CPUs ignore requests to shift 32 bit integers by 32 bits, which could be the case above.
-			word_type this_word = mWord[word_index] & mask;
+			const word_type mask = (static_cast<word_type>(~static_cast<word_type>(0)) >> (kBitsPerWord - 1 - bit_index)) >> 1; // We do two shifts here because many CPUs ignore requests to shift 32 bit integers by 32 bits, which could be the case above.
+
+			word_type this_word;
+
+			if(word_index < (size_type)NW)
+				this_word = mWord[word_index] & mask;
+			else // last_find == NW * kBitsPerWord (see the clamp above): every bit of the last word is a candidate.
+				this_word = mWord[--word_index];
 
 			for(;;)
 			{
@@ -1340,10 +1350,16 @@ EA_RESTORE_GCC_WARNING()
 	inline typename BitsetBase<1, WordType>::size_type 
 	BitsetBase<1, WordType>::DoFindPrev(size_type last_find) const
 	{
+		// Clamp: a last_find beyond kBitsPerWord would otherwise underflow the shift below.
+		if(last_find > (size_type)kBitsPerWord)
+			last_find = (size_type)kBitsPerWord;
+
 		if(last_find > 0)
 		{
 			// Mask off previous bits of word so our search becomes a "find first".
-			const word_type this_word = mWord[0] & ((~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
+			// Note: the mask must be truncated to the word type before the shift, as operator~ on a
+			// type smaller than int yields a sign extended (i.e. all ones) int instead of the word mask.
+			const word_type this_word = mWord[0] & (static_cast<word_type>(~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
 
 			return GetLastBit(this_word);
 		}
@@ -1428,8 +1444,11 @@ EA_RESTORE_GCC_WARNING()
 				n -= kBitsPerWord;
 			}
 
-			mWord[1] = (mWord[1] << n) | (mWord[0] >> (kBitsPerWord - n)); // Intentionally use | instead of +.
-			mWord[0] <<= n;
+			if(n) // n can be zero here (see above) and shifting by kBitsPerWord - 0 would be undefined.
+			{
+				mWord[1] = (mWord[1] << n) | (mWord[0] >> (kBitsPerWord - n)); // Intentionally use | instead of +.
+				mWord[0] <<= n;
+			}
 			// We let the parent class turn off any upper bits.
 		}
 	}
@@ -1447,8 +1466,11 @@ EA_RESTORE_GCC_WARNING()
 				n -= kBitsPerWord;
 			}
 			
-			mWord[0] = (mWord[0] >> n) | (mWord[1] << (kBitsPerWord - n)); // Intentionally use | instead of +.
-			mWord[1] >>= n;
+			if(n) // n can be zero here (see above) and shifting by kBitsPerWord - 0 would be undefined.
+			{
+				mWord[0] = (mWord[0] >> n) | (mWord[1] << (kBitsPerWord - n)); // Intentionally use | instead of +.
+				mWord[1] >>= n;
+			}
 		}
 	}
 
@@ -1684,6 +1706,10 @@ EA_RESTORE_GCC_WARNING()
 	inline typename BitsetBase<2, WordType>::size_type 
 	BitsetBase<2, WordType>::DoFindPrev(size_type last_find) const
 	{
+		// Clamp: a last_find beyond 2 * kBitsPerWord would otherwise underflow the mask shift below.
+		if(last_find > (size_type)(2 * kBitsPerWord))
+			last_find = (size_type)(2 * kBitsPerWord);
+
 		// If the last find was in the second word, we must check it and then possibly the first.
 		if(last_find > (size_type)kBitsPerWord)
 		{
@@ -1691,7 +1717,7 @@ EA_RESTORE_GCC_WARNING()
 			last_find -= kBitsPerWord;
 
 			// Mask off previous bits of word so our search becomes a "find first".
-			word_type this_word = mWord[1] & ((~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
+			word_type this_word = mWord[1] & (static_cast<word_type>(~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
 
 			// Step through words.
 			size_type lbiw = GetLastBit(this_word);
@@ -1707,7 +1733,7 @@ EA_RESTORE_GCC_WARNING()
 		else if(last_find != 0)
 		{
 			// Mask off previous bits of word so our search becomes a "find first".
-			word_type this_word = mWord[0] & ((~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
+			word_type this_word = mWord[0] & (static_cast<word_type>(~static_cast<word_type>(0)) >> (kBitsPerWord - last_find));
 
 			const size_type lbiw = GetLastBit(this_word);
 
@@ -1846,7 +1872,7 @@ EA_RESTORE_GCC_WARNING()
 	inline typename bitset<N, WordType>::this_type&
 	bitset<N, WordType>::operator<<=(size_type n)
 	{
-		if(EASTL_LIKELY((intptr_t)n < (intptr_t)N))
+		if(EASTL_LIKELY(n < N))
 		{
 			EA_DISABLE_VC_WARNING(6313)
 			base_type::operator<<=(n);

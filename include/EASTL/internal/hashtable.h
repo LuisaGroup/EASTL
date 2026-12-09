@@ -89,6 +89,11 @@ namespace eastl
 	/// translation unit (and every DLL) its own private copy; that breaks the
 	/// empty-hashtable invariants checked by validate() and by the asserts in the
 	/// insertion paths, which compare mpBucketArray against &gpEmptyBucketArray[0].
+	///
+	/// EASTL_API is required: the objects of the `eastl` target are merged into the
+	/// core DLL and every other DLL links against it, so the symbol has to be
+	/// exported/imported like the rest of the non-template EASTL API (without it,
+	/// linking e.g. the CUDA backend fails with LNK2019).
 	EASTL_API extern void* gpEmptyBucketArray[2];
 
 

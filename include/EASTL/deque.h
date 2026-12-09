@@ -607,7 +607,7 @@ namespace eastl
 		// The only time you can set an allocator is with an empty unused container, such as right after construction.
 		if(EASTL_LIKELY(mAllocator != allocator))
 		{
-			if(EASTL_LIKELY(mpPtrArray && (mItBegin.mpCurrentArrayPtr == mItEnd.mpCurrentArrayPtr))) // If we are empty and so can safely deallocate the existing memory... We could also test for empty(), but that's a more expensive calculation and more involved clearing, though it would be more flexible.
+			if(EASTL_LIKELY(mpPtrArray && (mItBegin.mpCurrent == mItEnd.mpCurrent))) // If we are empty and so can safely deallocate the existing memory... Note that comparing the subarray pointers instead would wrongly report a deque whose elements all live in one subarray as empty.
 			{
 				DoFreeSubarrays(mItBegin.mpCurrentArrayPtr, mItEnd.mpCurrentArrayPtr + 1);
 				DoFreePtrArray(mpPtrArray, mnPtrArraySize);
@@ -659,7 +659,7 @@ namespace eastl
 		// 		EASTL_FAIL_MSG("deque::DoAllocatePtrArray -- improbably large request.");
 		// #endif
 
-		T** pp = (T**)allocate_memory(mAllocator, n * sizeof(T*), EASTL_ALIGN_OF(T), 0);
+		T** pp = (T**)allocate_memory(mAllocator, n * sizeof(T*), EASTL_ALIGN_OF(T*), 0);
 		EASTL_ASSERT_MSG(pp != nullptr, "the behaviour of eastl::allocators that return nullptr is not defined.");
 
 		#if EASTL_DEBUG
@@ -910,7 +910,7 @@ namespace eastl
 
 	template <typename T, typename Pointer, typename Reference, unsigned kDequeSubarraySize>
 	DequeIterator<T, Pointer, Reference, kDequeSubarraySize>::DequeIterator(T** pCurrentArrayPtr, T* pCurrent)
-		: mpCurrent(pCurrent), mpBegin(*pCurrentArrayPtr), mpEnd(pCurrent + kDequeSubarraySize), mpCurrentArrayPtr(pCurrentArrayPtr)
+		: mpCurrent(pCurrent), mpBegin(*pCurrentArrayPtr), mpEnd(mpBegin + kDequeSubarraySize), mpCurrentArrayPtr(pCurrentArrayPtr)
 	{
 		// Empty
 	}
@@ -1016,19 +1016,20 @@ namespace eastl
 			mpCurrent += n;
 		else
 		{
-			// This implementation is a branchless version which works by offsetting 
-			// the math to always be in the positive range. Much of the values here
-			// reduce to constants and both the multiplication and division are of 
-			// power of two sizes and so this calculation ends up compiling down to 
-			// just one addition, one shift and one subtraction. This algorithm has 
-			// a theoretical weakness in that on 32 bit systems it will fail if the 
-			// value of n is >= (2^32 - 2^24) or 4,278,190,080 of if kDequeSubarraySize
-			// is >= 2^24 or 16,777,216.
+			// Much of the values here reduce to constants and both the multiplication
+			// and division are of power of two sizes and so this calculation ends up
+			// compiling down to just one addition, one shift and one subtraction. Note
+			// that the division has to round towards negative infinity instead of merely
+			// truncating towards zero (which is what C++ integer division does), as any
+			// subarrayPosition that is not a multiple of kDequeSubarraySize would
+			// otherwise yield a subarray index that is off by one.
 			EASTL_CT_ASSERT((kDequeSubarraySize & (kDequeSubarraySize - 1)) == 0); // Verify that it is a power of 2.
-			const difference_type subarrayIndex = (((16777216 + subarrayPosition) / (difference_type)kDequeSubarraySize)) - (16777216 / (difference_type)kDequeSubarraySize);
+			const difference_type kSubarraySize = (difference_type)kDequeSubarraySize;
+			const difference_type subarrayIndex = (subarrayPosition >= 0) ? (subarrayPosition / kSubarraySize) :
+																		  -(((-subarrayPosition) + kSubarraySize - 1) / kSubarraySize);
 
 			SetSubarray(mpCurrentArrayPtr + subarrayIndex);
-			mpCurrent = mpBegin + (subarrayPosition - (subarrayIndex * (difference_type)kDequeSubarraySize));
+			mpCurrent = mpBegin + (subarrayPosition - (subarrayIndex * kSubarraySize));
 		}
 		return *this;
 	}

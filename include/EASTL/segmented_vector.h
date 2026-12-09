@@ -79,6 +79,10 @@ namespace eastl
 
 
 								segmented_vector(const Allocator& allocator = Allocator());
+								segmented_vector(const this_type& other);
+								segmented_vector(this_type&& other);
+		this_type&				operator=(const this_type& other);
+		this_type&				operator=(this_type&& other);
 								~segmented_vector();
 
 		allocator_type&			get_allocator();
@@ -228,6 +232,63 @@ namespace eastl
 	}
 
 	template <typename T, size_t Count, typename Allocator>
+	inline segmented_vector<T, Count, Allocator>::segmented_vector(const this_type& other)
+	:	mAllocator(other.mAllocator)
+	,	mFirstSegment(0)
+	,	mLastSegment(0)
+	,	mSegmentCount(0)
+	{
+		for(const_iterator i = other.begin(); i != other.end(); ++i)
+			push_back(*i);
+	}
+
+	template <typename T, size_t Count, typename Allocator>
+	inline segmented_vector<T, Count, Allocator>::segmented_vector(this_type&& other)
+	:	mAllocator(other.mAllocator)
+	,	mFirstSegment(other.mFirstSegment)
+	,	mLastSegment(other.mLastSegment)
+	,	mSegmentCount(other.mSegmentCount)
+	{
+		other.mFirstSegment = 0;
+		other.mLastSegment  = 0;
+		other.mSegmentCount = 0;
+	}
+
+	template <typename T, size_t Count, typename Allocator>
+	inline typename segmented_vector<T, Count, Allocator>::this_type&
+	segmented_vector<T, Count, Allocator>::operator=(const this_type& other)
+	{
+		if(this != &other)
+		{
+			clear(); // Elements are copy constructed with our own allocator.
+
+			for(const_iterator i = other.begin(); i != other.end(); ++i)
+				push_back(*i);
+		}
+		return *this;
+	}
+
+	template <typename T, size_t Count, typename Allocator>
+	inline typename segmented_vector<T, Count, Allocator>::this_type&
+	segmented_vector<T, Count, Allocator>::operator=(this_type&& other)
+	{
+		if(this != &other)
+		{
+			clear(); // Release our own segments before adopting someone else's.
+
+			mAllocator    = other.mAllocator; // The adopted segments must be freed with the allocator that made them.
+			mFirstSegment = other.mFirstSegment;
+			mLastSegment  = other.mLastSegment;
+			mSegmentCount = other.mSegmentCount;
+
+			other.mFirstSegment = 0;
+			other.mLastSegment  = 0;
+			other.mSegmentCount = 0;
+		}
+		return *this;
+	}
+
+	template <typename T, size_t Count, typename Allocator>
 	inline segmented_vector<T, Count, Allocator>::~segmented_vector()
 	{
 		clear();
@@ -290,9 +351,11 @@ namespace eastl
 	inline typename segmented_vector<T, Count, Allocator>::const_iterator
 	segmented_vector<T, Count, Allocator>::end() const
 	{
-		iterator i;
+		const_iterator i;
 		i.mCurrent = 0;
-		return (const_iterator&)i;
+		i.mEnd     = 0;
+		i.mSegment = 0;
+		return i;
 	}
 
 	template <typename T, size_t Count, typename Allocator>
@@ -427,10 +490,17 @@ namespace eastl
 	segmented_vector<T, Count, Allocator>::erase_unsorted(const iterator& i)
 	{
 		iterator ret(i);
+
+		// If we erase the last element then the erased slot stops being part of the vector and
+		// the returned iterator has to become end(), no matter how big its segment was.
+		const bool bIsLastElement = (i.mSegment == mLastSegment) && (i.mCurrent == (mLastSegment->end() - 1));
+
 		*i = back();
-		if (i.mSegment == mLastSegment && mLastSegment->mSize == 1)
-			ret.mCurrent = 0;
 		pop_back();
+
+		if(bIsLastElement)
+			ret.mCurrent = 0; // The end iterator of this container is the one with a null mCurrent.
+
 		return ret;
 	}
 

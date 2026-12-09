@@ -615,7 +615,7 @@ namespace eastl
 	inline typename vector_multimap<K, T, C, A, RAC>::reverse_iterator
 	vector_multimap<K, T, C, A, RAC>::erase(const_reverse_iterator first, const_reverse_iterator last)
 	{
-		return reverse_iterator(base_type::erase((++last).base(), (++first).base()));
+		return reverse_iterator(base_type::erase(last.base(), first.base()));
 	}
 
 
