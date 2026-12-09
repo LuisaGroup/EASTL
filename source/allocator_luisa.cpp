@@ -13,9 +13,26 @@
 namespace eastl
 {
 #ifdef _WIN32
+// Note: on Windows the CRT keeps bookkeeping for _aligned_malloc() pointers, so
+// a pointer that was obtained from _aligned_malloc() must be released with
+// _aligned_free() (_aligned_realloc() for reallocation) and never with free() /
+// realloc(). Because deallocate() and reallocate() receive no alignment
+// information we cannot tell which allocation path produced a pointer, so the
+// CRT fallback below always uses the aligned CRT functions.
 #define EASTL_ALIGNED_ALLOC(align, size) _aligned_malloc(size, align)
+#define EASTL_CRT_FREE(p) _aligned_free(p)
+#define EASTL_CRT_REALLOC(p, size) _aligned_realloc(p, size, EASTL_SYSTEM_ALLOCATOR_MIN_ALIGNMENT)
 #else
-#define EASTL_ALIGNED_ALLOC(align, size) ::aligned_alloc(align, size)
+// posix_memalign() (unlike C11 aligned_alloc()) does not require the size to be
+// a multiple of the alignment, and its result can be released with free().
+static inline void* eastl_posix_memalign(size_t align, size_t size)
+{
+	void* p = nullptr;
+	return (posix_memalign(&p, align, size) == 0) ? p : nullptr;
+}
+#define EASTL_ALIGNED_ALLOC(align, size) eastl_posix_memalign(align, size)
+#define EASTL_CRT_FREE(p) std::free(p)
+#define EASTL_CRT_REALLOC(p, size) std::realloc(p, size)
 #endif
 	namespace detail
 	{
@@ -90,7 +107,7 @@ namespace eastl
 #ifdef EASTL_MIMALLOC_ENABLED
 		return mi_realloc(originPtr, n);
 #else
-		return std::realloc(originPtr, n);
+		return EASTL_CRT_REALLOC(originPtr, n);
 #endif
 #endif
 	}
@@ -103,7 +120,8 @@ namespace eastl
 #ifdef EASTL_MIMALLOC_ENABLED
 		return mi_malloc(n);
 #else
-		return std::malloc(n);
+		// Must match EASTL_CRT_FREE() below: on Windows this is _aligned_malloc().
+		return EASTL_ALIGNED_ALLOC(EASTL_SYSTEM_ALLOCATOR_MIN_ALIGNMENT, n);
 #endif
 #endif
 	}
@@ -136,7 +154,7 @@ namespace eastl
 #ifdef EASTL_MIMALLOC_ENABLED
 		mi_free(p);
 #else
-		std::free(p);
+		EASTL_CRT_FREE(p);
 #endif
 #endif
 	}

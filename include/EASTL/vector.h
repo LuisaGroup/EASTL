@@ -523,7 +523,12 @@ namespace eastl
 	    size_type currentCapacity)
 	{
 		// This needs to return a value of at least currentCapacity and at least 1.
-		return currentCapacity * 1.5 + 8;
+		// Note: integer arithmetic only; the previous implementation promoted to double
+		// (currentCapacity * 1.5) which is both slower on the allocation hot path and
+		// loses precision above 2^53.
+		const size_type growth = currentCapacity >> 1; // floor(currentCapacity / 2)
+		const size_type newCapacity = currentCapacity + growth + 8;
+		return newCapacity > currentCapacity ? newCapacity : currentCapacity + 1;
 	}
 
 
@@ -592,9 +597,12 @@ namespace eastl
 			DoSwap(x);
 		else
 		{
-			this_type temp(eastl::move(*this)); // move construct so we don't require the use of copy-ctors that prevent
-			                                    // the use of move-only types.
-			temp.swap(x);
+			// The allocators are not interchangeable, so we cannot simply steal x's buffer: we have to
+			// move each element into memory that we allocate with our own allocator and then leave x
+			// empty (x's buffer is released by x, with x's own allocator).
+			DoInitFromIterator(eastl::make_move_iterator(x.mpBegin), eastl::make_move_iterator(x.mpEnd),
+			                   EASTL_ITC_NS::random_access_iterator_tag());
+			x.clear();
 		}
 	}
 
@@ -885,6 +893,9 @@ namespace eastl
 	template <typename T, typename Allocator>
 	inline void vector<T, Allocator>::shrink_to_fit()
 	{
+		if (mpEnd == internalCapacityPtr()) // Nothing to do: we are already tight.
+			return;
+
 		// This is the simplest way to accomplish this, and it is as efficient as any other.
 		this_type temp =
 		    this_type(move_iterator<iterator>(begin()), move_iterator<iterator>(end()), internalAllocator());
@@ -1073,8 +1084,9 @@ namespace eastl
 	{
 		if (mpEnd == internalCapacityPtr())
 		{
-			const size_type newSize = (size_type)(mpEnd - mpBegin) + 1;
-			reserve(newSize);
+			// Grow geometrically (same policy as the other growth paths); asking for exactly
+			// size + 1 here would make repeated calls O(N^2).
+			DoGrow(GetNewCapacity(size_type(mpEnd - mpBegin)));
 		}
 
 		return mpEnd++;
@@ -1819,8 +1831,10 @@ namespace eastl
 	{ // and some functions that need to clear our capacity (e.g. operator=) aren't supposed to require
 	  // default-constructibility.
 		clear();
-		this_type temp(eastl::move(*this)); // This is the simplest way to accomplish this,
-		swap(temp);                         // and it is as efficient as any other.
+		// Note: this must actually release the buffer. A previous implementation moved *this into a
+		// temporary and swapped it back, which left the buffer (and its allocator association) intact.
+		DoFree(mpBegin, (size_type)(internalCapacityPtr() - mpBegin));
+		mpBegin = mpEnd = internalCapacityPtr() = nullptr;
 	}
 
 
@@ -2040,24 +2054,31 @@ namespace eastl
 		const size_type nNewSize = GetNewCapacity(nPrevSize);
 		pointer const pNewData = DoAllocate(nNewSize);
 
+		// Note: the new element is constructed *before* the existing elements are moved out of the
+		// old buffer. Otherwise a self-referencing argument (e.g. v.push_back(v[0])) would be read
+		// from an already moved-from element.
+		pointer const pNewValue = pNewData + nPrevSize;
+
 #if EASTL_EXCEPTIONS_ENABLED
-		pointer pNewEnd = pNewData; // Assign pNewEnd a value here in case the copy throws.
+		::new ((void*)pNewValue) value_type(eastl::forward<Args>(args)...);
+
+		pointer pNewEnd = pNewData;
 		try
 		{
-			pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
-			::new ((void*)pNewEnd) value_type(eastl::forward<Args>(args)...);
-			pNewEnd++;
+			for (pointer p = mpBegin; p != mpEnd; ++p, ++pNewEnd)
+				::new ((void*)pNewEnd) value_type(eastl::move_if_noexcept(*p));
 		}
 		catch (...)
 		{
 			eastl::destruct(pNewData, pNewEnd);
+			eastl::destruct(pNewValue, pNewValue + 1);
 			DoFree(pNewData, nNewSize);
 			throw;
 		}
 #else
-		pointer pNewEnd = eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
-		::new ((void*)pNewEnd) value_type(eastl::forward<Args>(args)...);
-		pNewEnd++;
+		::new ((void*)pNewValue) value_type(eastl::forward<Args>(args)...);
+		eastl::uninitialized_move_ptr_if_noexcept(mpBegin, mpEnd, pNewData);
+		pointer pNewEnd = pNewValue + 1;
 #endif
 
 		eastl::destruct(mpBegin, mpEnd);

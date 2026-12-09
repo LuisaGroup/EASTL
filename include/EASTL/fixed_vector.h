@@ -344,7 +344,7 @@ namespace eastl
 	{
 		if(this != &x)
 		{
-			clear();
+			clear(true); // Release any overflow buffer: it belongs to our (old) allocator.
 
 			#if EASTL_ALLOCATOR_COPY_ENABLED
 				get_allocator() = x.get_allocator(); // The primary effect of this is to copy the overflow allocator.
@@ -451,10 +451,13 @@ namespace eastl
 				if((uintptr_t)mpBegin != (uintptr_t)mBuffer.buffer)
 					DoFree(mpBegin, (size_type)(internalCapacityPtr() - mpBegin));
 
-				mpEnd      = pNewData + (pCopyEnd - mpBegin);
-				mpBegin    = pNewData;
-				internalCapacityPtr() = mpBegin + n;
-			} // Else the new capacity would be within our fixed buffer.
+					mpEnd = pNewData + (pCopyEnd - mpBegin);
+					mpBegin = pNewData;
+					// When we move back to the internal buffer the usable capacity is the whole buffer
+					// (kMaxSize), not the requested n: otherwise the inline capacity would be
+					// permanently reduced and later growth would spill to the heap prematurely.
+					internalCapacityPtr() = mpBegin + (((uintptr_t)pNewData == (uintptr_t)&mBuffer.buffer[0]) ? kMaxSize : n);
+				} // Else the new capacity would be within our fixed buffer.
 			else if(n < nPrevSize) // If the newly requested capacity is less than our size, we do what vector::set_capacity does and resize, even though we actually aren't reducing the capacity.
 				resize(n);
 		}
@@ -551,8 +554,11 @@ namespace eastl
 	inline void* fixed_vector<T, nodeCount, bEnableOverflow, OverflowAllocator>::DoPushBackUninitialized(false_type, size_t n)
 	{
 		EASTL_ASSERT((mpEnd + n) <= internalCapacityPtr());
+		(void)n;
 
-		return mpEnd++;
+		value_type* const pResult = mpEnd;
+		mpEnd += n;
+		return pResult;
 	}
 
 

@@ -126,6 +126,9 @@ namespace eastl
 	// tree. The bulk of the work of the tree maintenance is done in 
 	// these functions.
 	//
+	// Note: RBTreeIncrement/RBTreeDecrement are defined inline below (they used to be
+	// out-of-line EASTL_API functions, which turned every ++/-- of a map/set iterator
+	// into an uninlinable cross-module call).
 	EASTL_API rbtree_node_base* RBTreeIncrement    (const rbtree_node_base* pNode);
 	EASTL_API rbtree_node_base* RBTreeDecrement    (const rbtree_node_base* pNode);
 	EASTL_API rbtree_node_base* RBTreeGetMinChild  (const rbtree_node_base* pNode);
@@ -1832,7 +1835,10 @@ namespace eastl
 		// return first;
 
 		// Version which erases in order from last to first, but is slightly more efficient:
-		return reverse_iterator(erase((++last).base(), (++first).base()));
+		// Note: a reverse half-open range [first, last) corresponds to the forward half-open
+		// range [last.base(), first.base()); incrementing the iterators would shift the erased
+		// range by one element (and is undefined when last == rend()).
+		return reverse_iterator(erase(last.base(), first.base()));
 	}
 
 

@@ -84,7 +84,12 @@ namespace eastl
 	/// a new empty hashtable allocates no memory. It has two entries, one for 
 	/// the first lone empty (NULL) bucket, and one for the non-NULL trailing sentinel.
 	/// 
-	inline static void* gpEmptyBucketArray[2] = { nullptr, (void*)uintptr_t(~0) };
+	/// Note: this must be a single object with external linkage (defined in
+	/// hashtable.cpp). It used to be `inline static`, which gives every
+	/// translation unit (and every DLL) its own private copy; that breaks the
+	/// empty-hashtable invariants checked by validate() and by the asserts in the
+	/// insertion paths, which compare mpBucketArray against &gpEmptyBucketArray[0].
+	EASTL_API extern void* gpEmptyBucketArray[2];
 
 
 	/// EASTL_MACRO_SWAP
@@ -1511,7 +1516,9 @@ namespace eastl
 	{
 		if(this != &x)
 		{
-			clear();
+			// Note: the buckets must be released before we adopt x's allocator, otherwise we would
+			// keep a bucket array that was allocated by our previous allocator.
+			clear(true);
 
 			#if EASTL_ALLOCATOR_COPY_ENABLED
 				mAllocator = x.mAllocator;
@@ -2003,7 +2010,11 @@ namespace eastl
 		#endif
 				if(bRehash.first)
 				{
-					n = (size_type)bucket_index(k, c, (uint32_t)bRehash.second);
+					// Note: the key is re-extracted from the node instead of using the 'k' argument:
+					// k may be a reference into a value that its caller has already moved into pNodeNew
+					// (see DoInsertValue(value_type&&)), in which case k is a moved-from object and
+					// hashing it would produce a wrong bucket index.
+					n = (size_type)bucket_index(mExtractKey(pNodeNew->mValue), c, (uint32_t)bRehash.second);
 					DoRehash(bRehash.second);
 				}
 
@@ -2236,8 +2247,12 @@ namespace eastl
 		// The benefit is that equal_range can work in a sensible manner and that
 		// erase(value) can more quickly find equal values. The downside is that
 		// this insertion operation taking some extra time. How important is it to
-		// us that equal_range span all equal items? 
-		node_type* const pNodePrev = DoFindNode(mpBucketArray[n], k, c);
+		// us that equal_range span all equal items?
+		//
+		// Note: the key is re-extracted from the node rather than using the 'k' argument,
+		// because 'value' has been moved into pNodeNew above and 'k' may be a reference
+		// into that now moved-from value.
+		node_type* const pNodePrev = DoFindNode(mpBucketArray[n], mExtractKey(pNodeNew->mValue), c);
 
 		if(pNodePrev == NULL)
 		{
@@ -2949,8 +2964,8 @@ namespace eastl
 
 	template <typename K, typename V, typename A, typename EK, typename Eq,
 			  typename H1, typename H2, typename H, typename RP, bool bC, bool bM, bool bU>
-	inline void swap(const hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>& a, 
-					 const hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>& b)
+	inline void swap(hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>& a, 
+					 hashtable<K, V, A, EK, Eq, H1, H2, H, RP, bC, bM, bU>& b)
 	{
 		a.swap(b);
 	}

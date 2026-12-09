@@ -21,7 +21,10 @@ namespace eastl
 	/// a new empty hashtable allocates no memory. It has two entries, one for 
 	/// the first lone empty (NULL) bucket, and one for the non-NULL trailing sentinel.
 	/// 
-//	EASTL_API void* gpEmptyBucketArray[2] = { NULL, (void*)uintptr_t(~0) };
+	/// This is the one and only definition; it is declared in internal/hashtable.h.
+	/// (It used to be declared `inline static` in the header, which gave every
+	/// translation unit its own copy and broke the empty-hashtable invariants.)
+	EASTL_API void* gpEmptyBucketArray[2] = { nullptr, (void*)uintptr_t(~0) };
 
 
 
@@ -92,8 +95,10 @@ namespace eastl
 	///
 	uint32_t prime_rehash_policy::GetPrevBucketCountOnly(uint32_t nBucketCountHint)
 	{
-		const uint32_t nPrime = *(eastl::upper_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint) - 1);
-		return nPrime;
+		const uint32_t* const p = eastl::upper_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint);
+		// If the hint is smaller than the smallest prime, upper_bound() returns the beginning of
+		// the array and p - 1 would read out of bounds (gPrimeNumberArray[-1]).
+		return (p == gPrimeNumberArray) ? *p : *(p - 1);
 	}
 
 
@@ -103,7 +108,8 @@ namespace eastl
 	///
 	uint32_t prime_rehash_policy::GetPrevBucketCount(uint32_t nBucketCountHint) const
 	{
-		const uint32_t nPrime = *(eastl::upper_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint) - 1);
+		const uint32_t* const p = eastl::upper_bound(gPrimeNumberArray, gPrimeNumberArray + kPrimeCount, nBucketCountHint);
+		const uint32_t nPrime  = (p == gPrimeNumberArray) ? *p : *(p - 1);
 
 		mnNextResize = (uint32_t)ceilf(nPrime * mfMaxLoadFactor);
 		return nPrime;
