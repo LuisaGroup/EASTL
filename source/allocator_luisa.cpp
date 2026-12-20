@@ -140,7 +140,7 @@ static inline void* eastl_posix_memalign(size_t align, size_t size)
 		pResult = detail::gpCustomAllocFunctions.load(std::memory_order_acquire)->mpfnRealloc(originPtr, n);
 #else
 #ifdef EASTL_MIMALLOC_ENABLED
-		pResult = mi_realloc(originPtr, n);
+		pResult = mi_realloc_aligned(originPtr, n, EASTL_ALLOCATOR_MIN_ALIGNMENT);
 #else
 		pResult = EASTL_CRT_REALLOC(originPtr, n);
 #endif
@@ -162,7 +162,7 @@ static inline void* eastl_posix_memalign(size_t align, size_t size)
 		return detail::gpCustomAllocFunctions.load(std::memory_order_acquire)->mpfnMalloc(n);
 #else
 #ifdef EASTL_MIMALLOC_ENABLED
-		return mi_malloc(n);
+		return mi_malloc_aligned(n, EASTL_ALLOCATOR_MIN_ALIGNMENT);
 #else
 		// Must match EASTL_CRT_FREE() below: on Windows this is _aligned_malloc().
 		return EASTL_ALIGNED_ALLOC(EASTL_SYSTEM_ALLOCATOR_MIN_ALIGNMENT, n);
