@@ -207,6 +207,11 @@ namespace eastl
 		typedef VectorBase<T, Allocator> base_type;
 		typedef vector<T, Allocator> this_type;
 
+		template <class T2, class Allocator2, class U>
+		friend typename vector<T2, Allocator2>::size_type erase_unsorted(vector<T2, Allocator2>& c, const U& value);
+		template <class T2, class Allocator2, class P>
+		friend typename vector<T2, Allocator2>::size_type erase_unsorted_if(vector<T2, Allocator2>& c, P predicate);
+
 	public:
 		typedef T value_type;
 		typedef T* pointer;
@@ -2337,6 +2342,79 @@ namespace eastl
 	{
 		// Erases all elements that satisfy the predicate pred from the container.
 		c.erase(eastl::remove_if(c.begin(), c.end(), predicate), c.end());
+	}
+
+	///////////////////////////////////////////////////////////////////////
+	// erase_unsorted / erase_unsorted_if
+	//
+	// Serve a similar purpose as erase/erase_if above, but do not preserve the
+	// relative order of what is left in the vector: elements are moved in from
+	// the back, which avoids shifting and keeps the operation O(n) with fewer
+	// moves.
+	///////////////////////////////////////////////////////////////////////
+	template <class T, class Allocator, class U>
+	typename vector<T, Allocator>::size_type erase_unsorted(vector<T, Allocator>& c, const U& value)
+	{
+		auto itRemove = c.begin();
+		auto ritMove = c.rbegin();
+
+		while(true)
+		{
+			itRemove = eastl::find(itRemove, ritMove.base(), value);
+			if (itRemove == ritMove.base()) // any elements to remove?
+				break;
+
+			ritMove = eastl::find_if(ritMove, eastl::make_reverse_iterator(itRemove), [&value](const T& elem) { return elem != value; });
+			if (itRemove == ritMove.base()) // any elements that can be moved into place?
+				break;
+
+			*itRemove = eastl::move(*ritMove);
+			++itRemove;
+			++ritMove;
+		}
+
+		// now all elements in the range [itRemove, c.end()) are either to be removed or have already been moved from.
+		auto numRemoved = eastl::distance(itRemove, c.end());
+		eastl::destruct(itRemove, c.end());
+		c.mpEnd = itRemove;
+
+		// Note: This is technically a lossy conversion when size_type
+		// is 32bits and ptrdiff_t is 64bits (could happen on 64bit
+		// systems when EASTL_SIZE_T_32BIT is set). In practice this
+		// is fine because if EASTL_SIZE_T_32BIT is set then the vector
+		// should not have more elements than fit in a uint32_t and so
+		// the distance here should fit in a size_type.
+		return static_cast<typename vector<T, Allocator>::size_type>(numRemoved);
+	}
+
+	template <class T, class Allocator, class Predicate>
+	typename vector<T, Allocator>::size_type erase_unsorted_if(vector<T, Allocator>& c, Predicate predicate)
+	{
+		// Erases all elements that satisfy predicate from the container.
+		auto itRemove = c.begin();
+		auto ritMove = c.rbegin();
+
+		while(true)
+		{
+			itRemove = eastl::find_if(itRemove, ritMove.base(), predicate);
+			if (itRemove == ritMove.base()) // any elements to remove?
+				break;
+
+			ritMove = eastl::find_if(ritMove, eastl::make_reverse_iterator(itRemove), not_fn(predicate));
+			if (itRemove == ritMove.base()) // any elements that can be moved into place?
+				break;
+
+			*itRemove = eastl::move(*ritMove);
+			++itRemove;
+			++ritMove;
+		}
+
+		// now all elements in the range [itRemove, c.end()) are either to be removed or have already been moved from.
+		auto numRemoved = eastl::distance(itRemove, c.end());
+		eastl::destruct(itRemove, c.end());
+		c.mpEnd = itRemove;
+
+		return static_cast<typename vector<T, Allocator>::size_type>(numRemoved);
 	}
 } // namespace eastl
 
