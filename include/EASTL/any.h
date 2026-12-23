@@ -28,8 +28,11 @@
 	#pragma once // Some compilers (e.g. VC++) benefit significantly from using this. We've measured 3-4% build speed improvements in apps as a result.
 #endif
 
+#include <EASTL/allocator.h>
 #include <EASTL/internal/config.h>
 #include <EASTL/internal/in_place_t.h>
+#include <EASTL/type_traits.h>
+#include <EASTL/utility.h>
 #if EASTL_RTTI_ENABLED
 	#include <typeinfo>
 #endif
