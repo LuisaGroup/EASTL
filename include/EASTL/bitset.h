@@ -26,6 +26,7 @@
 
 #include <EASTL/internal/config.h>
 #include <EASTL/algorithm.h>
+#include <EASTL/type_traits.h>
 
 EA_DISABLE_ALL_VC_WARNINGS();
 #include <stddef.h>
@@ -116,6 +117,128 @@ namespace eastl
 	#endif
 
 
+
+	template <size_t N, typename WordType>
+	class bitset;
+
+	namespace detail
+	{
+		template<typename T>
+		struct is_word_type : bool_constant<!is_const_v<T> && !is_volatile_v<T> && !is_same_v<T, bool> && is_integral_v<T> && is_unsigned_v<T>> {};
+
+		template<typename T>
+		constexpr bool is_word_type_v = is_word_type<T>::value;
+
+		// slices the min(N, UInt) lowest significant bits from value.
+		template<size_t N, typename WordType, typename UInt>
+		eastl::enable_if_t<is_word_type_v<UInt>> from_unsigned_integral(bitset<N, WordType>& bs, UInt value)
+		{
+			constexpr size_t numWords = (N > 0) ? ((N - 1) / (CHAR_BIT * sizeof(WordType)) + 1) : 0; // BITSET_WORD_COUNT(N, WordType) but 0 for N == 0
+
+			WordType* data = bs.data();
+
+			EA_CONSTEXPR_IF (numWords > 0)
+			{
+				// copy everything from value into our word array:
+				constexpr size_t bytes_to_copy = eastl::min_alt(numWords * sizeof(WordType), sizeof(UInt));
+				memcpy(data, &value, bytes_to_copy);
+
+				// zero any remaining elements in our array:
+				memset(reinterpret_cast<unsigned char*>(data) + bytes_to_copy, 0, numWords * sizeof(WordType) - bytes_to_copy);
+
+				// we may have copied bits into the final element that are unusable (ie. bit positions > N).
+				// zero these bits out, as this is an invariant for our implementation.
+				EA_CONSTEXPR_IF (N % (CHAR_BIT * sizeof(WordType)) != 0)
+				{
+					constexpr WordType lastElemUsedBitsMask = (WordType(1) << (N % (CHAR_BIT * sizeof(WordType)))) - 1;
+					data[numWords - 1] &= lastElemUsedBitsMask;
+				}
+			}
+			else
+			{
+				data[0] = 0; // our bitset implementation has a single element even when N == 0.
+			}
+		}
+
+		// This is here to work around the lack of `if constexpr` in C++14, so that calling
+		// (WordType(1) << (CHAR_BIT * sizeof(UInt))) doesn't trigger warnings/errors when
+		// sizeof(UInt) >= sizeof(WordType)
+		template<typename UInt, typename WordType, size_t NumWords, bool bAssertOnOverflow, bool bDoPartialCopy = (sizeof(UInt) < sizeof(WordType))>
+		struct to_unsigned_integral_helper
+		{};
+
+		template<typename UInt, typename WordType, size_t NumWords, bool bAssertOnOverflow>
+		struct to_unsigned_integral_helper<UInt, WordType, NumWords, bAssertOnOverflow, true>
+		{
+			static size_t copyWords(const WordType* data, UInt* result)
+			{
+				constexpr size_t bytes_to_copy = sizeof(UInt);
+				memcpy(result, data, bytes_to_copy);
+
+				// check remaining uncopied bits from the first word are zero:
+				constexpr WordType lastElemOverflowBitsMask = static_cast<WordType>(~((WordType(1) << (CHAR_BIT * sizeof(UInt))) - 1));
+				if ((data[0] & lastElemOverflowBitsMask) != 0)
+				{
+#if EASTL_EXCEPTIONS_ENABLED
+					throw std::overflow_error("target type cannot represent the full bitset.");
+#elif EASTL_ASSERT_ENABLED
+					EA_CONSTEXPR_IF(bAssertOnOverflow)
+						EASTL_FAIL_MSG("overflow_error");
+#endif
+				}
+				return 1;
+			}
+		};
+
+		template<typename UInt, typename WordType, size_t NumWords, bool bAssertOnOverflow>
+		struct to_unsigned_integral_helper<UInt, WordType, NumWords, bAssertOnOverflow, false>
+		{
+			static size_t copyWords(const WordType* data, UInt* result)
+			{
+				constexpr size_t bytes_to_copy = eastl::min_alt(NumWords * sizeof(WordType), sizeof(UInt));
+				memcpy(result, data, bytes_to_copy);
+
+				return bytes_to_copy / sizeof(WordType);
+			}
+		};
+
+
+
+		template<typename UInt, bool bAssertOnOverflow, size_t N, typename WordType>
+		eastl::enable_if_t<is_word_type_v<UInt>, UInt> to_unsigned_integral(const bitset<N, WordType>& bs)
+		{
+			constexpr size_t kNumWords = (N > 0) ? ((N - 1) / (CHAR_BIT * sizeof(WordType)) + 1) : 0; // BITSET_WORD_COUNT(N, WordType) but 0 for N == 0
+
+			EA_CONSTEXPR_IF (kNumWords > 0)
+			{
+				const WordType* data = bs.data();
+
+				UInt result = 0;
+
+				const size_t numWordsCopied = to_unsigned_integral_helper<UInt, WordType, kNumWords, bAssertOnOverflow>::copyWords(data, &result);
+
+				// check any remaining uncopied words are zero (don't contain any useful information).
+				for (size_t wordIndex = numWordsCopied; wordIndex < kNumWords; ++wordIndex)
+				{
+					if (data[wordIndex] != 0)
+					{
+#if EASTL_EXCEPTIONS_ENABLED
+						throw std::overflow_error("target type cannot represent the full bitset.");
+#elif EASTL_ASSERT_ENABLED
+						EA_CONSTEXPR_IF (bAssertOnOverflow)
+							EASTL_FAIL_MSG("overflow_error");
+#endif
+					}
+				}
+
+				return result;
+			}
+			else
+			{
+				return 0;
+			}
+		}
+	} // namespace detail
 
 	/// BitsetBase
 	///
@@ -431,6 +554,41 @@ namespace eastl
 
 		void          from_uint32(uint32_t value);
 		void          from_uint64(uint64_t value);
+		/// to_xxx_assert_convertible()
+		///
+		/// Equivalent to the standard library's to_ulong() / to_ullong().
+		/// Asserts / throws an exception if the bitset cannot be represented as the target integer type.
+		///
+		uint32_t			to_uint32_assert_convertible() const { return detail::to_unsigned_integral<uint32_t, true>(*this); }
+		uint64_t			to_uint64_assert_convertible() const { return detail::to_unsigned_integral<uint64_t, true>(*this); }
+		unsigned long		to_ulong_assert_convertible()  const { return detail::to_unsigned_integral<unsigned long, true>(*this); }
+		unsigned long long	to_ullong_assert_convertible() const { return detail::to_unsigned_integral<unsigned long long, true>(*this); }
+		/// to_xxx_no_assert_convertible()
+		///
+		/// Prefer to_xxx_assert_convertible() instead of these functions.
+		/// Different from the standard:
+		/// Does *NOT* assert that the bitset can be represented as the target integer type.
+		///
+		uint32_t			to_uint32_no_assert_convertible() const { return detail::to_unsigned_integral<uint32_t, false>(*this); }
+		uint64_t			to_uint64_no_assert_convertible() const { return detail::to_unsigned_integral<uint64_t, false>(*this); }
+		unsigned long		to_ulong_no_assert_convertible()  const { return detail::to_unsigned_integral<unsigned long, false>(*this); }
+		unsigned long long	to_ullong_no_assert_convertible() const { return detail::to_unsigned_integral<unsigned long long, false>(*this); }
+		/// as_uint<UInt>() / as_xxx()
+		///
+		/// Extension to the standard: Cast to a unsigned integral that can represent the entire bitset.
+		/// If the target type cannot represent the entire bitset, then issue a compile error (overload does not exist).
+		/// Never throws / asserts.
+		///
+		template<typename UInt>
+		eastl::enable_if_t<detail::is_word_type_v<UInt> && N <= (CHAR_BIT * sizeof(UInt)), UInt>	as_uint() const noexcept { return detail::to_unsigned_integral<UInt, true>(*this); }
+		template<size_t NumBits = N>
+		eastl::enable_if_t<NumBits <= (CHAR_BIT * sizeof(uint32_t)), uint32_t>						as_uint32() const noexcept { return to_uint32_assert_convertible(); }
+		template<size_t NumBits = N>
+		eastl::enable_if_t<NumBits <= (CHAR_BIT * sizeof(uint64_t)), uint64_t>						as_uint64() const noexcept { return to_uint64_assert_convertible(); }
+		template<size_t NumBits = N>
+		eastl::enable_if_t<NumBits <= (CHAR_BIT * sizeof(unsigned long)), unsigned long>			as_ulong() const noexcept { return to_ulong_assert_convertible(); }
+		template<size_t NumBits = N>
+		eastl::enable_if_t<NumBits <= (CHAR_BIT * sizeof(unsigned long long)), unsigned long long>	as_ullong() const noexcept { return to_ullong_assert_convertible(); }
 
 	  //unsigned long to_ulong()  const;    // We inherit this from the base class.
 	  //uint32_t      to_uint32() const;
